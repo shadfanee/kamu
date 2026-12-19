@@ -12,6 +12,7 @@ dependencies = [
     "cryptography>=51.0.1",
     "httpx>=0.29.0",
     "jinja2>=3.1.6",
+    "jsonschema>=4.26.0",
     "mcp>=2.4.0",
     "pydantic>=2.14.4",
     "textual>=8.2.8",
@@ -28,9 +29,14 @@ dev = [
     "pytest-asyncio>=1.5.0",
     "pytest-timeout>=2.4.0",
     "ruff>=0.17.8",
+    "types-jsonschema>=4.26.0.20261006",
 ]
 
 [project.scripts]
+kamu-gateway = "kamu.gateway.app:main"
+kamu-chat = "kamu.cli.chat:main"
+kamu-ctl = "kamu.cli.ctl:main"
+kamu-dev = "kamu.devmode:main"
 kamu-fake-model = "kamu.fakes.fake_model:main"
 kamu-fake-mcp = "kamu.fakes.fake_mcp:main"
 
@@ -47,10 +53,10 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "S", "BLE", "RUF", "SIM", "PT", "ASYNC"]
-ignore = ["S101", "S603", "S607", "S104", "RUF001", "RUF002", "RUF003"]
+ignore = ["S101", "S603", "S607", "S104", "RUF001", "RUF002", "RUF003", "E501", "ASYNC109"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S", "B017", "PT011", "PT018", "BLE", "SIM117", "E501"]
+"tests/**" = ["S", "B017", "PT011", "PT018", "BLE", "SIM117", "E501", "ASYNC110", "ASYNC240", "RUF015"]
 
 [tool.mypy]
 strict = true

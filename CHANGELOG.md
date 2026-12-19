@@ -14,3 +14,17 @@ Deployments pin a tag; read this before bumping.
   verification, shared test vectors.
 - Fake OpenAI-compatible model server (with llama-swap lifecycle emulation) and fake MCP server.
 - CI: lint, type check, tests, nftables syntax check, secret and personal-data scans.
+- Gateway: Unix-socket server (systemd socket activation or self-bound), streaming replies,
+  "waking" status for llama-swap, per-conversation context in SQLite (whole exchanges, dropped
+  not summarised), reasoning stripped from stream and context, request and tool timeouts,
+  cancel, reconnect handling.
+- Model backends: any OpenAI-compatible endpoint; llama-swap lifecycle adapter (`/running`,
+  load via `/upstream`, unload).
+- Tools: MCP adapter (Streamable HTTP with bearer token, stdio), built-in `draft_reply`,
+  policy-filtered registry with Never warnings.
+- Permission engine: tiers, allowlist, JSON-schema validation, taint, per-request cap,
+  untrusted-output wrapping, Stop (persistent, cancels in-flight calls) and CLI-only resume,
+  Draft cards, signed Act approvals that run exactly the stored action.
+- Append-only, hash-chained audit log with no content by default.
+- `kamu-chat`, `kamu-ctl` (status, stop, resume, model load/unload, audit, config check/diff/render),
+  `kamu-dev`, and a shared contract script (`docs/contract-script.json`).

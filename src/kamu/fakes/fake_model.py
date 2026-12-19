@@ -251,6 +251,13 @@ class FakeModel:
         running = [] if st == "stopped" else [{"model": self.model_id, "state": st, "ttl": int(self.lifecycle.ttl)}]
         return JSONResponse({"running": running})
 
+    async def upstream(self, request: Request) -> Response:
+        """llama-swap's /upstream/<model>/<path>: starts the model, then proxies (here: health only)."""
+        if request.path_params.get("model") != self.model_id:
+            return PlainTextResponse("unknown model", status_code=404)
+        await self.lifecycle.ensure_loaded()
+        return PlainTextResponse("OK")
+
     async def unload(self, request: Request) -> Response:
         if self.lifecycle.state != "stopped":
             self.lifecycle.state = "stopped"
@@ -266,6 +273,7 @@ class FakeModel:
         if self.lifecycle.enabled:
             routes += [
                 Route("/running", self.running),
+                Route("/upstream/{model}/{rest:path}", self.upstream),
                 Route("/api/models/unload", self.unload, methods=["POST"]),
                 Route("/api/models/unload/{model:path}", self.unload, methods=["POST"]),
             ]

@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "description": "Scripted conversation shared by kamu (tests/test_contract.py, against the real gateway with fake services) and the companion app (against its mock gateway). Run it on the main socket. 'expect' waits for the next message matching every listed field (a subset match), skipping other messages, but an unexpected 'error' fails the script. 'send_signed_decision' signs the captured approval with the test-vector approval key (docs/test-vectors.json, device 'vector-phone'). Text starting with '/' drives kamu's fake model; a mock gateway can ignore it and reply as the expect steps describe.",
+  "device_id": "vector-phone",
+  "steps": [
+    {"send": {"type": "status_request"}},
+    {"expect": {"type": "status", "tools": {"stopped": false}}},
+
+    {"send": {"type": "user_message", "conversation_id": "contract-1", "message_id": "m1", "device_id": "vector-phone", "text": "hello"}},
+    {"expect": {"type": "token", "message_id": "m1"}},
+    {"expect": {"type": "message_done", "message_id": "m1", "conversation_id": "contract-1"}},
+
+    {"send": {"type": "user_message", "conversation_id": "contract-1", "message_id": "m2", "device_id": "vector-phone", "text": "/tool kamu__draft_reply {\"to\": \"teacher@example.edu\", \"subject\": \"Re: Homework 3\", \"body\": \"Thanks, I will submit by Friday.\"}"}},
+    {"expect": {"type": "approval_request", "tier": "draft", "conversation_id": "contract-1", "action": {"tool": "kamu.draft_reply", "arguments": {"to": "teacher@example.edu"}}}},
+    {"expect": {"type": "message_done", "message_id": "m2"}},
+
+    {"send": {"type": "user_message", "conversation_id": "contract-1", "message_id": "m3", "device_id": "vector-phone", "text": "/tool mail__set_flag {\"message_id\": \"m1\", \"flag\": \"done\"}"}},
+    {"expect": {"type": "approval_request", "tier": "act", "action": {"tool": "mail.set_flag", "arguments": {"message_id": "m1", "flag": "done"}}}, "capture": "act"},
+    {"expect": {"type": "message_done", "message_id": "m3"}},
+    {"send_signed_decision": {"capture": "act", "decision": "approve"}},
+    {"expect": {"type": "notify", "kind": "action_done"}, "ref_from": "act"},
+
+    {"send_signed_decision": {"capture": "act", "decision": "approve"}},
+    {"expect": {"type": "error", "code": "approval_rejected", "detail": "already_decided"}},
+
+    {"send": {"type": "resume"}},
+    {"expect": {"type": "error", "code": "forbidden"}},
+
+    {"send": {"type": "stop", "device_id": "vector-phone"}},
+    {"expect": {"type": "status", "tools": {"stopped": true}}},
+    {"expect": {"type": "notify", "kind": "stopped"}},
+
+    {"send": {"type": "model_load", "device_id": "vector-phone"}},
+    {"expect": {"type": "status", "model": "ready"}},
+    {"send": {"type": "model_unload", "device_id": "vector-phone"}},
+    {"expect": {"type": "status", "model": "asleep"}},
+
+    {"send": {"type": "system_request"}},
+    {"expect": {"type": "system", "config_ok": true}}
+  ]
+}

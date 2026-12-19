@@ -1,0 +1,810 @@
+"""The gateway: routes protocol messages, runs the tool loop, enforces policy.
+
+Transport-agnostic: a connection is anything with ``kind``, ``peer_uid``,
+``closed`` and a non-blocking ``send``. See kamu.gateway.server for sockets.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import logging
+import secrets
+import time
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+from pydantic import BaseModel, ValidationError
+
+from kamu import __version__
+from kamu.approvals.registry import DeviceRegistry
+from kamu.approvals.verify import ApprovalRejected, PendingApproval, verify_decision
+from kamu.approvals.verify import Decision as SignedDecision
+from kamu.backends.base import Finished, ModelBackend, ModelError, ModelState, Reasoning, Text, ToolCall, Unsupported
+from kamu.config.policy import Policy, Tier
+from kamu.config.schema import KamuConfig
+from kamu.policy.engine import Verdict, decide, wrap_error, wrap_result
+from kamu.protocol import messages as m
+from kamu.protocol.canonical import action_hash
+from kamu.store.audit import AuditLog
+from kamu.store.state import StateStore, StoredApproval, estimate_tokens
+from kamu.tools.base import ToolResult, ToolSpec
+from kamu.tools.builtin import draft_summary
+from kamu.tools.registry import Registry
+
+log = logging.getLogger("kamu.gateway")
+
+SocketKind = Literal["main", "cli"]
+
+
+class Conn(Protocol):
+    kind: SocketKind
+    peer_uid: int | None
+
+    @property
+    def closed(self) -> bool: ...
+
+    def send(self, msg: BaseModel) -> None: ...
+
+
+@dataclass
+class Inflight:
+    task: asyncio.Task[None]
+    conn: Conn
+    conversation_id: str
+    message_id: str
+
+
+@dataclass
+class StatusCache:
+    state: m.Health = "unknown"
+    checked_at: int | None = None
+    summary: Any = None
+    fetched: float = 0.0
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _clip(value: Any, depth: int = 0) -> Any:
+    """Make a status-tool result small: 20 items per list, 200 chars per string."""
+    if depth > 4:
+        return None
+    if isinstance(value, str):
+        return value[:200]
+    if isinstance(value, list):
+        return [_clip(v, depth + 1) for v in value[:20]]
+    if isinstance(value, dict):
+        return {str(k)[:64]: _clip(v, depth + 1) for k, v in list(value.items())[:30]}
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return str(value)[:200]
+
+
+@dataclass
+class Gateway:
+    cfg: KamuConfig
+    policy: Policy
+    system_prompt: str
+    backend: ModelBackend
+    registry: Registry
+    state: StateStore
+    audit: AuditLog
+    devices: DeviceRegistry
+    clock: Callable[[], float] = time.time
+    system_probe: Callable[[], dict[str, Any]] | None = None
+
+    conns: set[Conn] = field(default_factory=set)
+    inflight: dict[str, Inflight] = field(default_factory=dict)
+    busy: set[str] = field(default_factory=set)
+    tool_tasks: set[asyncio.Task[ToolResult]] = field(default_factory=set)
+    model_state: ModelState = "unknown"
+    model_override: ModelState | None = None
+    status_cache: dict[str, StatusCache] = field(default_factory=dict)
+    _gen_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _bg: list[asyncio.Task[None]] = field(default_factory=list)
+    _tasks: set[asyncio.Task[None]] = field(default_factory=set)
+
+    # ---- lifecycle -----------------------------------------------------------
+
+    async def start(self) -> None:
+        await self.registry.refresh()
+        self.model_state = await self._probe_model()
+        for w in self.registry.warnings:
+            self.audit.record("warning", detail=w[:300])
+        self.audit.record("start", detail=f"kamu {__version__}", count=len(self.registry.tools))
+        if self.state.stopped:
+            log.warning("tools are stopped (Stop persists across restarts); run kamu-ctl resume to re-enable")
+        self._bg = [
+            asyncio.create_task(self._model_poll_loop(), name="model-poll"),
+            asyncio.create_task(self._housekeeping_loop(), name="housekeeping"),
+            asyncio.create_task(self._status_tool_loop(), name="status-tools"),
+        ]
+
+    async def shutdown(self) -> None:
+        for t in self._bg:
+            t.cancel()
+        for inf in list(self.inflight.values()):
+            inf.task.cancel()
+        for tt in list(self.tool_tasks):
+            tt.cancel()
+        await asyncio.gather(*self._bg, *(i.task for i in self.inflight.values()), return_exceptions=True)
+        self.audit.record("shutdown")
+        self.audit.close()
+        self.state.close()
+        await self.backend.aclose()
+
+    # ---- connections -----------------------------------------------------------
+
+    def connected(self, conn: Conn) -> None:
+        self.conns.add(conn)
+        conn.send(self.status())
+
+    def disconnected(self, conn: Conn) -> None:
+        self.conns.discard(conn)
+
+    def broadcast(self, msg: BaseModel, *, main_only: bool = False, also: Conn | None = None) -> None:
+        targets = {c for c in self.conns if not main_only or c.kind == "main"}
+        if also is not None:
+            targets.add(also)
+        for c in targets:
+            if not c.closed:
+                c.send(msg)
+
+    async def handle_line(self, conn: Conn, line: bytes) -> None:
+        try:
+            msg = m.INBOUND.validate_json(line)
+        except ValidationError:
+            conn.send(m.Error(code=m.ErrorCode.BAD_REQUEST))
+            return
+        if msg.type in m.CLI_ONLY_TYPES and conn.kind != "cli":
+            self.audit.record("forbidden", socket=conn.kind, peer_uid=conn.peer_uid, detail=msg.type)
+            conn.send(m.Error(code=m.ErrorCode.FORBIDDEN, detail=f"{msg.type} is only accepted on the CLI socket"))
+            return
+        match msg:
+            case m.UserMessage():
+                self._start_request(conn, msg)
+            case m.ApprovalDecision():
+                await self._approval_decision(conn, msg)
+            case m.Stop():
+                await self.stop_tools(conn, msg.device_id)
+            case m.Resume():
+                self.resume_tools(conn)
+            case m.StatusRequest():
+                conn.send(self.status())
+            case m.SystemRequest():
+                conn.send(self.system())
+            case m.ModelLoad():
+                self._spawn(self._model_load(conn, msg.device_id))
+            case m.ModelUnload():
+                self._spawn(self._model_unload(conn, msg.device_id))
+            case m.Cancel():
+                inf = self.inflight.get(msg.message_id)
+                if inf is not None:
+                    inf.task.cancel()
+            case m.AuditRequest():
+                conn.send(m.Audit(events=self.audit.query(msg.since, msg.limit), head=self.audit.head))
+
+    def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    # ---- status ------------------------------------------------------------------
+
+    def current_model_state(self) -> ModelState:
+        return self.model_override or self.model_state
+
+    def status(self) -> m.Status:
+        servers: dict[str, m.Health] = {n: h.state for n, h in self.registry.health.items() if n != "kamu"}
+        health: dict[str, m.Health] = {}
+        for q, rule in self.policy.tools.items():
+            if rule.tier is Tier.NEVER:
+                continue
+            server = q.partition(".")[0]
+            if q in self.registry.tools:
+                st = self.registry.health.get(server)
+                health[q] = st.state if st else "unknown"
+            else:
+                health[q] = "error" if server in servers and servers[server] == "error" else "unknown"
+        extra: dict[str, Any] = {}
+        for srv in self.cfg.mcp:
+            if srv.status_key:
+                c = self.status_cache.get(srv.name, StatusCache())
+                extra[srv.status_key] = m.ServerSummary(
+                    state=c.state, checked_at=c.checked_at, summary=c.summary
+                ).model_dump(exclude_none=True)
+        return m.Status(
+            model=self.current_model_state(),
+            tools=m.ToolsStatus(
+                stopped=self.state.stopped, health=health, servers=servers, warnings=tuple(self.registry.warnings)
+            ),
+            **extra,
+        )
+
+    def system(self) -> m.System:
+        probe = self.system_probe() if self.system_probe else {}
+        srv = self.cfg.model.server
+        tps = getattr(self.backend, "last_tokens_per_second", None)
+        return m.System(
+            services=probe.get("services", []),
+            ports=probe.get("ports", []),
+            users=probe.get("users", []),
+            model_detail={
+                "id": self.cfg.model.id,
+                "backend": self.cfg.model.backend,
+                "state": self.current_model_state(),
+                "ttl": srv.ttl if srv else None,
+                "flags": list(srv.args) if srv else [],
+                "context_window": self.cfg.model.context_window,
+                "last_tokens_per_second": round(tps, 1) if isinstance(tps, float) else None,
+            },
+            config_ok=bool(probe.get("config_ok", True)),
+            versions={"kamu": __version__, **probe.get("versions", {})},
+        )
+
+    async def _probe_model(self) -> ModelState:
+        try:
+            return await self.backend.state()
+        except Exception:  # noqa: BLE001
+            return "unknown"
+
+    async def _model_poll_loop(self) -> None:
+        while True:
+            await asyncio.sleep(5 if self.conns else 30)
+            if self.model_override:
+                continue
+            st = await self._probe_model()
+            if st != self.model_state:
+                self.model_state = st
+                self.broadcast(self.status())
+
+    def _set_override(self, st: ModelState | None) -> None:
+        before = self.current_model_state()
+        self.model_override = st
+        if st is None and before in ("waking",):
+            self.model_state = "ready"
+        if self.current_model_state() != before:
+            self.broadcast(self.status())
+
+    async def _housekeeping_loop(self) -> None:
+        last_prune = 0.0
+        last_refresh = self.clock()
+        while True:
+            await asyncio.sleep(10)
+            now = self.clock()
+            for aid in self.state.expire_approvals(int(now)):
+                self.audit.record("approval_expired", approval_id=aid)
+                self.broadcast(m.Notify(kind="action_expired", ref_id=aid), main_only=True)
+            if now - last_prune > 3600:
+                n = self.state.prune(self.cfg.context.max_age_days)
+                if n:
+                    self.audit.record("context_pruned", count=n)
+                last_prune = now
+            if now - last_refresh > 300:
+                await self.registry.refresh()
+                last_refresh = now
+
+    async def _status_tool_loop(self) -> None:
+        while True:
+            for srv in self.cfg.mcp:
+                if not srv.status_key or not srv.status_tool:
+                    continue
+                c = self.status_cache.setdefault(srv.name, StatusCache())
+                if time.monotonic() - c.fetched < srv.status_cache_seconds:
+                    continue
+                await self._refresh_status_tool(srv.name, srv.status_tool, c)
+            await asyncio.sleep(5)
+
+    async def _refresh_status_tool(self, server: str, tool: str, c: StatusCache) -> None:
+        c.fetched = time.monotonic()
+        q = f"{server}.{tool}"
+        # Status uses only Read-tier tools, and nothing while tools are stopped.
+        if self.state.stopped or self.policy.tier_of(q) is not Tier.READ:
+            c.state = "unknown"
+            return
+        provider = self.registry.providers.get(server)
+        if provider is None:
+            return
+        before = (c.state, c.summary)
+        was_down = self.registry.health.get(server) is not None and self.registry.health[server].state == "error"
+        r = await provider.call(tool, {}, self.cfg.gateway.tool_timeout)
+        c.checked_at = int(self.clock())
+        if r.ok:
+            c.state = "ok"
+            try:
+                c.summary = _clip(json.loads(r.text))
+            except ValueError:
+                c.summary = _clip(r.text)
+        else:
+            c.state = "error"
+            c.summary = None
+        self.registry.mark(server, r.ok, r.error_code)
+        if r.ok and was_down:
+            await self.registry.refresh()  # the server is back: list its tools again
+        if (c.state, c.summary) != before:
+            self.broadcast(self.status())
+
+    # ---- Stop -------------------------------------------------------------------
+
+    async def stop_tools(self, conn: Conn, device_id: str) -> None:
+        self.state.set_stopped(True)
+        n = len(self.tool_tasks)
+        for t in list(self.tool_tasks):
+            t.cancel()
+        self.audit.record("stop", device_id=device_id, socket=conn.kind, peer_uid=conn.peer_uid, count=n)
+        log.warning("tools stopped by %s (%s socket); %d call(s) cancelled", device_id, conn.kind, n)
+        self.broadcast(self.status(), also=conn)
+        self.broadcast(m.Notify(kind="stopped"), also=conn)
+
+    def resume_tools(self, conn: Conn) -> None:
+        assert conn.kind == "cli"
+        self.state.set_stopped(False)
+        self.audit.record("resume", socket=conn.kind, peer_uid=conn.peer_uid)
+        log.warning("tools resumed from the CLI socket (uid %s)", conn.peer_uid)
+        self.broadcast(self.status(), also=conn)
+        self.broadcast(m.Notify(kind="resumed"), also=conn)
+
+    # ---- model load / unload ------------------------------------------------------
+
+    async def _model_load(self, conn: Conn, device_id: str) -> None:
+        self.audit.record("model_load", device_id=device_id, socket=conn.kind)
+        if not self.backend.supports_lifecycle:
+            conn.send(m.Error(code=m.ErrorCode.UNSUPPORTED))
+            return
+        self._set_override("waking")
+        try:
+            await self.backend.load()
+        except (ModelError, Unsupported) as e:
+            self.audit.record("model_load_failed", code=getattr(e, "code", "unsupported"))
+            conn.send(m.Error(code=m.ErrorCode.MODEL_UNAVAILABLE))
+        finally:
+            self.model_override = None
+            self.model_state = await self._probe_model()
+            self.broadcast(self.status())
+
+    async def _model_unload(self, conn: Conn, device_id: str) -> None:
+        self.audit.record("model_unload", device_id=device_id, socket=conn.kind)
+        if not self.backend.supports_lifecycle:
+            conn.send(m.Error(code=m.ErrorCode.UNSUPPORTED))
+            return
+        for inf in list(self.inflight.values()):
+            inf.task.cancel()
+        try:
+            await self.backend.unload()
+        except (ModelError, Unsupported):
+            conn.send(m.Error(code=m.ErrorCode.MODEL_UNAVAILABLE))
+        self.model_override = None
+        self.model_state = await self._probe_model()
+        self.broadcast(self.status())
+
+    # ---- requests ---------------------------------------------------------------------
+
+    def _start_request(self, conn: Conn, msg: m.UserMessage) -> None:
+        if msg.conversation_id in self.busy or msg.message_id in self.inflight:
+            conn.send(m.Error(code=m.ErrorCode.BUSY, message_id=msg.message_id))
+            return
+        self.busy.add(msg.conversation_id)
+        task = asyncio.create_task(self._run_request(conn, msg), name=f"request-{msg.message_id}")
+        self.inflight[msg.message_id] = Inflight(task, conn, msg.conversation_id, msg.message_id)
+
+    def _send(self, conn: Conn, msg: BaseModel) -> None:
+        if not conn.closed:
+            conn.send(msg)
+
+    async def _run_request(self, conn: Conn, msg: m.UserMessage) -> None:
+        t0 = time.monotonic()
+        outcome = "ok"
+        final: list[BaseModel] = [m.MessageDone(message_id=msg.message_id, conversation_id=msg.conversation_id)]
+        self.audit.record(
+            "request",
+            conversation_id=msg.conversation_id,
+            message_id=msg.message_id,
+            device_id=msg.device_id,
+            socket=conn.kind,
+            peer_uid=conn.peer_uid,
+            chars=len(msg.text),
+            content=msg.text,
+        )
+        try:
+            async with asyncio.timeout(self.cfg.gateway.request_timeout):
+                await self._reply(conn, msg)
+        except TimeoutError:
+            outcome = "timeout"
+            final.insert(0, m.Token(message_id=msg.message_id, text="\n\n[Kamu stopped: the request took too long.]"))
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            final = [m.Error(code=m.ErrorCode.CANCELLED, message_id=msg.message_id)]
+        except ModelError as e:
+            outcome = f"model_error:{e.code}"
+            log.warning("model error: %s", e.code)
+            final = [m.Error(code=m.ErrorCode.MODEL_UNAVAILABLE, message_id=msg.message_id, detail=e.code)]
+        except Exception:
+            outcome = "internal_error"
+            log.exception("request failed")
+            final = [m.Error(code=m.ErrorCode.INTERNAL, message_id=msg.message_id)]
+        finally:
+            if self.model_override == "waking":
+                self.model_override = None
+                self.model_state = await self._probe_model()
+                self.broadcast(self.status())
+            self.busy.discard(msg.conversation_id)
+            self.inflight.pop(msg.message_id, None)
+            self.audit.record(
+                "request_done",
+                conversation_id=msg.conversation_id,
+                message_id=msg.message_id,
+                outcome=outcome,
+                duration_ms=(time.monotonic() - t0) * 1000,
+            )
+            for f in final:
+                self._send(conn, f)
+            if conn.closed and outcome == "ok":
+                self.broadcast(m.Notify(kind="reply_ready", ref_id=msg.message_id), main_only=True)
+
+    def _toolset_for(self, conn: Conn) -> str:
+        g = self.cfg.gateway
+        return (g.cli_toolset or g.toolset) if conn.kind == "cli" else g.toolset
+
+    async def _reply(self, conn: Conn, msg: m.UserMessage) -> None:
+        conv, mid = msg.conversation_id, msg.message_id
+        g = self.cfg.gateway
+        if self.backend.supports_lifecycle:
+            st = await self._probe_model()
+            self.model_state = st
+            if st in ("asleep", "waking"):
+                self._set_override("waking")
+
+        offered = [] if self.state.stopped else self.registry.offered(self._toolset_for(conn))
+        offered_names = {s.qualified for s in offered}
+        tools_json = [s.openai() for s in offered]
+        system = {"role": "system", "content": self.system_prompt}
+        fixed_cost = estimate_tokens(len(self.system_prompt) + len(json.dumps(tools_json)) + len(msg.text))
+        budget = max(0, self.cfg.context_max_tokens - fixed_cost)
+        history = self.state.context(conv, budget, self.cfg.context.max_turns, self.cfg.context.max_age_days)
+        exchange: list[dict[str, Any]] = [{"role": "user", "content": msg.text}]
+        calls_used = 0
+        cap_hit = False
+
+        async with self._gen_lock:
+            while True:
+                text, fin = await self._generate(
+                    conn, mid, [system, *history, *exchange], [] if cap_hit else tools_json
+                )
+                assistant: dict[str, Any] = {"role": "assistant", "content": text or None}
+                calls = [] if cap_hit else fin.tool_calls
+                if calls:
+                    assistant["tool_calls"] = [
+                        {"id": c.id, "type": "function", "function": {"name": c.name[:128], "arguments": c.arguments}}
+                        for c in calls
+                    ]
+                exchange.append(assistant)
+                if not calls:
+                    break
+                for call in calls:
+                    if calls_used >= g.max_tool_calls:
+                        cap_hit = True
+                        result = wrap_error(
+                            None, f"tool call limit reached ({g.max_tool_calls}); answer with what you have"
+                        )
+                        self.audit.record("tool_cap", conversation_id=conv, message_id=mid, count=calls_used)
+                    else:
+                        calls_used += 1
+                        result = await self._execute(conn, msg, call, offered_names)
+                    exchange.append({"role": "tool", "tool_call_id": call.id, "content": result})
+                if cap_hit:
+                    # One last turn without tools so the model can answer from what it has.
+                    continue
+            if cap_hit:
+                note = f"\n\n[Kamu stopped after {g.max_tool_calls} tool calls.]"
+                self._send(conn, m.Token(message_id=mid, text=note))
+                exchange[-1]["content"] = (exchange[-1].get("content") or "") + note
+        self.state.append_exchange(conv, exchange)
+
+    async def _generate(
+        self, conn: Conn, mid: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> tuple[str, Finished]:
+        parts: list[str] = []
+        fin = Finished()
+        async for ev in self.backend.chat(messages, tools):
+            if isinstance(ev, Text):
+                if self.model_override == "waking":
+                    self._set_override(None)
+                parts.append(ev.text)
+                self._send(conn, m.Token(message_id=mid, text=ev.text))
+            elif isinstance(ev, Reasoning):
+                if self.model_override == "waking":
+                    self._set_override(None)
+                if self.cfg.gateway.show_reasoning:
+                    self._send(conn, m.Reasoning(message_id=mid, text=ev.text))
+            elif isinstance(ev, Finished):
+                fin = ev
+        if self.model_override == "waking":
+            self._set_override(None)
+        return "".join(parts), fin
+
+    # ---- tool calls ---------------------------------------------------------------------
+
+    async def _execute(self, conn: Conn, msg: m.UserMessage, call: ToolCall, offered: set[str]) -> str:
+        conv, mid = msg.conversation_id, msg.message_id
+        q, spec = self.registry.resolve(call.name)
+        tainted = self.state.is_tainted(conv)
+        d = decide(
+            policy=self.policy,
+            qualified=q,
+            spec=spec,
+            offered=offered,
+            raw_arguments=call.arguments,
+            stopped=self.state.stopped,
+            tainted=tainted,
+        )
+        tool_label = q if q else f"invalid:{_sha(call.name)[:12]}"
+        self.audit.record(
+            "tool_decision",
+            conversation_id=conv,
+            message_id=mid,
+            tool=tool_label,
+            tier=d.tier.value,
+            decision=d.verdict.value,
+            reason=d.reason[:200],
+            args_sha256=_sha(call.arguments),
+            tainted=tainted,
+        )
+        if d.verdict is Verdict.REFUSE or spec is None or d.arguments is None:
+            return wrap_error(q, f"refused: {d.reason}")
+        if d.verdict is Verdict.DRAFT:
+            return self._draft(conn, msg, spec, d.arguments, tainted)
+        if d.verdict is Verdict.NEEDS_APPROVAL:
+            return self._request_approval(conn, msg, spec, d.arguments, tainted)
+        result = await self._call(spec, d.arguments, conv, mid, d.tier)
+        return self._wrap(spec, result, conv)
+
+    async def _call(
+        self, spec: ToolSpec, args: dict[str, Any], conv: str | None, mid: str | None, tier: Tier
+    ) -> ToolResult:
+        provider = self.registry.providers.get(spec.server)
+        if provider is None:
+            return ToolResult(False, "tool server not configured", error_code="unavailable")
+        t0 = time.monotonic()
+        task = asyncio.create_task(provider.call(spec.name, args, self.cfg.gateway.tool_timeout))
+        self.tool_tasks.add(task)
+        try:
+            result = await task
+        except asyncio.CancelledError:
+            if task.cancelled() and self.state.stopped:
+                result = ToolResult(False, "cancelled: tools were stopped", error_code="stopped")
+            else:
+                task.cancel()
+                raise
+        finally:
+            self.tool_tasks.discard(task)
+        self.registry.mark(spec.server, result.ok or result.error_code == "tool_error", result.error_code)
+        self.audit.record(
+            "tool_call",
+            conversation_id=conv,
+            message_id=mid,
+            tool=spec.qualified,
+            tier=tier.value,
+            outcome="ok" if result.ok else (result.error_code or "error"),
+            duration_ms=(time.monotonic() - t0) * 1000,
+            args=json.dumps(args, ensure_ascii=False)[:4000] if tier is Tier.ACT else None,
+            args_sha256=_sha(json.dumps(args, sort_keys=True)),
+            chars=len(result.text),
+            content=result.text[:2000],
+        )
+        return result
+
+    def _wrap(self, spec: ToolSpec, result: ToolResult, conv: str | None) -> str:
+        rule = self.policy.tools.get(spec.qualified)
+        limit = (
+            rule.max_result_chars if rule and rule.max_result_chars else None
+        ) or self.cfg.gateway.tool_result_max_chars
+        if spec.untrusted and result.text and result.error_code not in ("timeout", "unavailable", "stopped"):
+            if conv is not None and not self.state.is_tainted(conv):
+                self.state.mark_tainted(conv)
+                self.audit.record("tainted", conversation_id=conv, tool=spec.qualified)
+            text = result.text if result.ok else f"error: {result.text}"
+            return wrap_result(spec.qualified, text, untrusted=True, limit=limit)
+        if not result.ok:
+            return wrap_error(spec.qualified, result.text[:500])
+        return wrap_result(spec.qualified, result.text, untrusted=False, limit=limit)
+
+    def _draft(self, conn: Conn, msg: m.UserMessage, spec: ToolSpec, args: dict[str, Any], tainted: bool) -> str:
+        approval_id = "drf_" + secrets.token_hex(8)
+        action = {"tool": spec.qualified, "arguments": args}
+        now = self.clock()
+        expires = int(now) + self.cfg.gateway.approval_ttl
+        self.state.add_approval(
+            StoredApproval(
+                approval_id,
+                msg.conversation_id,
+                msg.message_id,
+                "draft",
+                action,
+                action_hash(action),
+                draft_summary(args),
+                now,
+                expires,
+                "shown",
+                tainted,
+            )
+        )
+        req = m.ApprovalRequest(
+            approval_id=approval_id,
+            summary=draft_summary(args),
+            action=action,
+            tier="draft",
+            expires_at=expires,
+            conversation_id=msg.conversation_id,
+            message_id=msg.message_id,
+            tainted=tainted,
+        )
+        self.broadcast(req, main_only=True, also=conn)
+        self.audit.record(
+            "draft",
+            conversation_id=msg.conversation_id,
+            message_id=msg.message_id,
+            tool=spec.qualified,
+            approval_id=approval_id,
+            tainted=tainted,
+        )
+        return wrap_result(
+            spec.qualified,
+            "The draft was shown to the user as a card. It has not been sent.",
+            untrusted=False,
+            limit=1000,
+        )
+
+    def _request_approval(
+        self, conn: Conn, msg: m.UserMessage, spec: ToolSpec, args: dict[str, Any], tainted: bool
+    ) -> str:
+        approval_id = "apr_" + secrets.token_hex(8)
+        action = {"tool": spec.qualified, "arguments": args}
+        try:
+            h = action_hash(action)
+        except ValueError:
+            return wrap_error(
+                spec.qualified, "refused: arguments can't be approved (use strings instead of decimal numbers)"
+            )
+        now = self.clock()
+        expires = int(now) + self.cfg.gateway.approval_ttl
+        summary = f"Run {spec.qualified}"
+        self.state.add_approval(
+            StoredApproval(
+                approval_id,
+                msg.conversation_id,
+                msg.message_id,
+                "act",
+                action,
+                h,
+                summary,
+                now,
+                expires,
+                "pending",
+                tainted,
+            )
+        )
+        self.audit.record(
+            "approval_requested",
+            conversation_id=msg.conversation_id,
+            message_id=msg.message_id,
+            tool=spec.qualified,
+            tier="act",
+            approval_id=approval_id,
+            args=json.dumps(args, ensure_ascii=False)[:4000],
+            args_sha256=h,
+            tainted=tainted,
+        )
+        self.broadcast(
+            m.ApprovalRequest(
+                approval_id=approval_id,
+                summary=summary,
+                action=action,
+                tier="act",
+                expires_at=expires,
+                conversation_id=msg.conversation_id,
+                message_id=msg.message_id,
+                tainted=tainted,
+            ),
+            main_only=True,
+            also=conn,
+        )
+        return wrap_result(
+            spec.qualified,
+            f"This action needs the user's approval on their phone (request {approval_id}). It has NOT run. "
+            "Tell the user it is waiting for their approval.",
+            untrusted=False,
+            limit=1000,
+        )
+
+    # ---- approval decisions --------------------------------------------------------------
+
+    async def _approval_decision(self, conn: Conn, msg: m.ApprovalDecision) -> None:
+        stored = self.state.get_approval(msg.approval_id)
+        pending = (
+            PendingApproval(
+                stored.approval_id, stored.action, stored.tier, stored.expires_at, decided=stored.state != "pending"
+            )
+            if stored
+            else None
+        )
+        signed = SignedDecision(
+            msg.approval_id, msg.device_id, msg.decision, msg.action_hash, msg.timestamp, msg.signature
+        )
+        try:
+            decision = verify_decision(
+                pending, signed, self.devices, int(self.clock()), self.cfg.gateway.approval_clock_skew
+            )
+        except ApprovalRejected as e:
+            self._reject(conn, msg, e.reason.value)
+            return
+        assert stored is not None
+        if not self.state.claim_approval(
+            msg.approval_id, "approved" if decision == "approve" else "denied", msg.device_id
+        ):
+            self._reject(conn, msg, "already_decided")
+            return
+        self.audit.record(
+            "approval_decision",
+            approval_id=msg.approval_id,
+            device_id=msg.device_id,
+            decision=decision,
+            tool=str(stored.action.get("tool")),
+            socket=conn.kind,
+        )
+        if decision == "deny":
+            self._note(
+                stored, f"[Kamu: the user denied the request to run {stored.action.get('tool')}. It did not run.]"
+            )
+            self.broadcast(m.Notify(kind="action_denied", ref_id=msg.approval_id), main_only=True, also=conn)
+            return
+        await self._run_approved(conn, stored)
+
+    def _reject(self, conn: Conn, msg: m.ApprovalDecision, reason: str) -> None:
+        self.audit.record(
+            "approval_rejected",
+            approval_id=msg.approval_id,
+            device_id=msg.device_id,
+            reason=reason,
+            socket=conn.kind,
+            peer_uid=conn.peer_uid,
+        )
+        conn.send(m.Error(code=m.ErrorCode.APPROVAL_REJECTED, detail=reason))
+        self.broadcast(m.Notify(kind="approval_rejected", ref_id=msg.approval_id), main_only=True)
+
+    async def _run_approved(self, conn: Conn, stored: StoredApproval) -> None:
+        q = str(stored.action.get("tool"))
+        args = stored.action.get("arguments")
+        spec = self.registry.tools.get(q)
+        # Re-check at run time: Stop, and the policy (which may have changed since).
+        why = None
+        if self.state.stopped:
+            why = "tools are stopped"
+        elif self.policy.tier_of(q) is not Tier.ACT or spec is None:
+            why = "the tool is no longer allowed"
+        elif not isinstance(args, dict):
+            why = "invalid stored action"
+        if why is not None or spec is None or not isinstance(args, dict):
+            self.state.set_approval_state(stored.approval_id, "failed")
+            self.audit.record("approved_action_blocked", approval_id=stored.approval_id, tool=q, reason=why)
+            self._note(stored, f"[Kamu: the approved action {q} did not run: {why}.]")
+            self.broadcast(m.Notify(kind="action_failed", ref_id=stored.approval_id), main_only=True, also=conn)
+            return
+        result = await self._call(spec, args, stored.conversation_id, stored.message_id, Tier.ACT)
+        self.state.set_approval_state(stored.approval_id, "done" if result.ok else "failed")
+        wrapped = self._wrap(spec, result, stored.conversation_id)
+        self._note(stored, f"[Kamu: the approved action {q} ran. Result:]\n{wrapped}")
+        self.broadcast(
+            m.Notify(kind="action_done" if result.ok else "action_failed", ref_id=stored.approval_id),
+            main_only=True,
+            also=conn,
+        )
+
+    def _note(self, stored: StoredApproval, text: str) -> None:
+        if stored.conversation_id:
+            with contextlib.suppress(Exception):
+                self.state.append_exchange(stored.conversation_id, [{"role": "assistant", "content": text}])

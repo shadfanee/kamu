@@ -184,8 +184,8 @@ args = ["-ngl", "99", "-fa", "on", "--temp", "0.7", "--no-such-flag", "--reasoni
 """
     report = check_host(parse_config(toml))
     errs = "\n".join(report.errors)
-    assert "llama-server does not accept --no-such-flag" in errs
-    assert "-ngl" not in errs and "--temp" not in errs and "-1" not in errs
+    flag_errors = {e.split("accept ")[1].split(" ")[0] for e in report.errors if "does not accept" in e}
+    assert flag_errors == {"--no-such-flag", "--reasoning-budget"}
     assert "user 'nosuchuser-kamu' does not exist" in errs
     assert "group 'nosuchgroup-kamu' does not exist" in errs
     assert any("system prompt" in w for w in report.warnings)

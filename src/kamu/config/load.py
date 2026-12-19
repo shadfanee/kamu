@@ -94,10 +94,17 @@ def check_policy_against_config(cfg: KamuConfig, policy: Policy) -> list[str]:
     """Problems where the policy names servers the config doesn't define."""
     servers = {m.name for m in cfg.mcp} | {"kamu"}
     problems = []
+    builtins = {"kamu.draft_reply"}
     for name, rule in policy.tools.items():
         server = name.partition(".")[0]
         if server not in servers and rule.tier is not Tier.NEVER:
             problems.append(f"policy tool {name!r}: no MCP server named {server!r} in kamu.toml")
+        if server == "kamu" and name not in builtins:
+            problems.append(f"policy tool {name!r}: there is no such built-in tool")
+        if rule.tier is Tier.DRAFT and server != "kamu":
+            problems.append(
+                f"policy tool {name!r}: only built-in tools can be Draft tier (an MCP tool may have side effects)"
+            )
     for ts in {cfg.gateway.toolset, cfg.gateway.cli_toolset or cfg.gateway.toolset}:
         if policy.toolsets and ts not in policy.toolsets:
             problems.append(f"toolset {ts!r} (from [gateway]) is not defined in the policy")

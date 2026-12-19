@@ -11,9 +11,9 @@ that will follow any instruction they read, including instructions hidden in
 an email. Every limit is enforced in code and by the operating system, never
 by the prompt.
 
-> **Status:** early (0.1 in development). The config schema, renderer,
-> protocol and approval verification are done; the gateway, permission engine
-> and control panel are in progress. See [CHANGELOG.md](CHANGELOG.md).
+> **Status:** early (0.1 in development). The gateway, permission engine,
+> approvals and CLI work; the privileged helper and the control panel TUI are
+> in progress. See [CHANGELOG.md](CHANGELOG.md).
 
 ## What it does
 
@@ -65,12 +65,27 @@ git clone https://github.com/shadfanee/kamu && cd kamu
 uv sync
 uv run pytest -q                       # everything runs against fakes
 
-# A fake model and a fake MCP server:
-uv run kamu-fake-model --lifecycle &   # OpenAI-compatible, mimics llama-swap
-uv run kamu-fake-mcp &                 # demo mailbox tools
+# Dev mode: fake model + fake MCP server + gateway, in a temp folder, as you.
+uv run kamu-dev
 ```
 
-Dev mode for the gateway and `kamu-chat` arrive with the gateway milestone.
+`kamu-dev` prints the socket to use. In another terminal:
+
+```sh
+uv run kamu-chat --socket /tmp/kamu-dev-XXXX/cli.sock
+you › any important email?
+you › /tool mail__recent_messages {}            # one demo email tries a prompt injection
+you › /tool kamu__draft_reply {"to": "a@example.com", "body": "Hi!"}
+you › /stop
+
+uv run kamu-ctl --socket /tmp/kamu-dev-XXXX/cli.sock audit
+uv run kamu-ctl --socket /tmp/kamu-dev-XXXX/cli.sock resume
+```
+
+The fake model obeys `/tool <name> <json>` lines and, like a gullible real
+model, follows instructions it finds in tool output, so you can watch the
+gateway refuse them. To try a real endpoint: `kamu-dev --model-url
+http://127.0.0.1:8000/v1 --backend openai`.
 
 ## Configuration
 

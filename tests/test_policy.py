@@ -75,3 +75,11 @@ def test_model_names_roundtrip() -> None:
     assert qualified_name("list_accounts") is None
     assert qualified_name("__x") is None
     assert qualified_name("Mail__x") is None
+
+
+def test_draft_tier_only_for_builtins() -> None:
+    cfg = load_config(EXAMPLES / "kamu.example.toml")
+    p = Policy.model_validate({"tools": {"mail.list_accounts": {"tier": "draft"}, "kamu.nope": {"tier": "read"}}})
+    problems = check_policy_against_config(cfg, p)
+    assert any("only built-in tools can be Draft" in x for x in problems)
+    assert any("no such built-in tool" in x for x in problems)
