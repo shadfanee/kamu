@@ -221,16 +221,22 @@ Draft tier (read-only card; never answered):
 * `tainted: true` means untrusted content (an email body, a web page) was in
   the conversation when this was produced, so it may have been influenced by
   it. Show that to the user.
-* Sent to the client that sent the `user_message` and to every client on the
-  main socket (so a request started from the terminal can be approved on the
-  phone). **There is no way to approve from the terminal.**
+* Act requests are sent to every connected client, on both sockets (so a
+  request started from the terminal can be approved on the phone, and the
+  control panel can show what's waiting). A client that connects later gets
+  every Act request that is still pending and unexpired, right after its
+  first `status`. Filter by `conversation_id` if you only want your own.
+  **There is no way to approve from the terminal.**
+* Draft cards go to the client that sent the `user_message` and to every
+  client on the main socket. They are not resent on reconnect.
 
 An Act-tier call never holds the reply open. The model is told the action is
 waiting for approval and finishes its reply. After a verified approval, the
 gateway runs the stored action and sends
 `notify {kind: "action_done" | "action_failed", ref_id: approval_id}`. After a
 deny or expiry it sends `notify {kind: "action_denied" | "action_expired",
-ref_id: approval_id}`. The outcome is added to the conversation context.
+ref_id: approval_id}`, to every client. The outcome is added to the
+conversation context.
 
 ### `notify`
 

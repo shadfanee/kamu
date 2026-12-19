@@ -144,6 +144,22 @@ class Gateway:
     def connected(self, conn: Conn) -> None:
         self.conns.add(conn)
         conn.send(self.status())
+        # A client that (re)connects sees Act requests still waiting for a decision.
+        now = int(time.time())
+        for a in self.state.pending_approvals():
+            if a.tier == "act" and a.expires_at > now:
+                conn.send(
+                    m.ApprovalRequest(
+                        approval_id=a.approval_id,
+                        summary=a.summary,
+                        action=a.action,
+                        tier="act",
+                        expires_at=a.expires_at,
+                        conversation_id=a.conversation_id,
+                        message_id=a.message_id,
+                        tainted=a.tainted,
+                    )
+                )
 
     def disconnected(self, conn: Conn) -> None:
         self.conns.discard(conn)
@@ -285,7 +301,7 @@ class Gateway:
             now = self.clock()
             for aid in self.state.expire_approvals(int(now)):
                 self.audit.record("approval_expired", approval_id=aid)
-                self.broadcast(m.Notify(kind="action_expired", ref_id=aid), main_only=True)
+                self.broadcast(m.Notify(kind="action_expired", ref_id=aid))
             if now - last_prune > 3600:
                 n = self.state.prune(self.cfg.context.max_age_days)
                 if n:
@@ -718,7 +734,6 @@ class Gateway:
                 message_id=msg.message_id,
                 tainted=tainted,
             ),
-            main_only=True,
             also=conn,
         )
         return wrap_result(
@@ -768,7 +783,7 @@ class Gateway:
             self._note(
                 stored, f"[Kamu: the user denied the request to run {stored.action.get('tool')}. It did not run.]"
             )
-            self.broadcast(m.Notify(kind="action_denied", ref_id=msg.approval_id), main_only=True, also=conn)
+            self.broadcast(m.Notify(kind="action_denied", ref_id=msg.approval_id))
             return
         await self._run_approved(conn, stored)
 
@@ -800,17 +815,13 @@ class Gateway:
             self.state.set_approval_state(stored.approval_id, "failed")
             self.audit.record("approved_action_blocked", approval_id=stored.approval_id, tool=q, reason=why)
             self._note(stored, f"[Kamu: the approved action {q} did not run: {why}.]")
-            self.broadcast(m.Notify(kind="action_failed", ref_id=stored.approval_id), main_only=True, also=conn)
+            self.broadcast(m.Notify(kind="action_failed", ref_id=stored.approval_id))
             return
         result = await self._call(spec, args, stored.conversation_id, stored.message_id, Tier.ACT)
         self.state.set_approval_state(stored.approval_id, "done" if result.ok else "failed")
         wrapped = self._wrap(spec, result, stored.conversation_id)
         self._note(stored, f"[Kamu: the approved action {q} ran. Result:]\n{wrapped}")
-        self.broadcast(
-            m.Notify(kind="action_done" if result.ok else "action_failed", ref_id=stored.approval_id),
-            main_only=True,
-            also=conn,
-        )
+        self.broadcast(m.Notify(kind="action_done" if result.ok else "action_failed", ref_id=stored.approval_id))
 
     def _note(self, stored: StoredApproval, text: str) -> None:
         if stored.conversation_id:

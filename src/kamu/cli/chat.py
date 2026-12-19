@@ -35,6 +35,7 @@ class Chat:
         self.client = client
         self.color = color
         self.conversation = "cli-" + uuid.uuid4().hex[:12]
+        self.mine: set[str] = set()
         self.pending: str | None = None
         self.done = asyncio.Event()
         self.done.set()
@@ -79,8 +80,11 @@ class Chat:
             if mid == self.pending or mid is None:
                 self.finish()
         elif t == "approval_request":
-            self.show_approval(msg)
-        elif t == "notify":
+            # Act requests are broadcast to every client; show only this conversation's.
+            if msg.get("conversation_id") == self.conversation:
+                self.mine.add(str(msg.get("approval_id")))
+                self.show_approval(msg)
+        elif t == "notify" and (msg.get("ref_id") in self.mine or msg.get("kind") in ("stopped", "resumed")):
             self.out(
                 _c(
                     DIM,
