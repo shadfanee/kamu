@@ -46,12 +46,15 @@ Limits live in code and in the operating system, never in the prompt.
   tampering detectable, not impossible: a compromised gateway could rewrite
   the whole file. The chain head is written to the system journal (which the
   gateway can't modify) at intervals, so a rewrite is detectable against it.
-* **`admin_group` is close to root.** Its members can use the helper to
-  restart Kamu's units and to apply a new `kamu.toml`. The helper renders
-  that config itself with root-owned templates and validates every value, so
-  members can't write arbitrary unit files, but they can, for example, change
-  which binary the model service runs (as the unprivileged model user) or
-  open a firewall guard. Only add people you'd give sudo to.
+* **`admin_group` is powerful.** Its members can use the helper to restart
+  Kamu's units, read their logs and apply a new `kamu.toml` or policy. The
+  helper renders the config itself with root-owned templates, validates every
+  value, and refuses changes to `[paths]`, `[users]`, `[services]`, `[helper]`,
+  `firewall.table` and the model unit's device list: those decide where root
+  writes and which user runs what, so they change only through the installer
+  with sudo. Members can still change the model's flags, the MCP servers the
+  gateway talks to, the tool policy and the firewall guards. Only add people
+  you trust with your assistant's configuration.
 * **Read tools can leak.** A Read tool's output goes to the model, and the
   model's reply goes to you. Kamu has no outbound channel for the model in
   this design (no Act tools without approval, no network for the gateway
@@ -61,6 +64,26 @@ Limits live in code and in the operating system, never in the prompt.
   machine. They don't replace binding services to loopback.
 * **Prompt delimiters are not a defence.** They help a well-behaved model.
   Kamu assumes they fail.
+
+## The helper
+
+`kamu-helper` is the only part that runs as root. It is socket activated and
+does a fixed list of things with fixed arguments (see
+`src/kamu/helper/core.py`):
+
+| Socket | Who (SO_PEERCRED) | Verbs |
+| --- | --- | --- |
+| admin | root or members of `users.admin_group` | status, restart, journal, user-check, firewall-reload, config-check, config-apply, policy-check, policy-apply |
+| app (off by default) | members of `users.app_group` | status; restart of `services.app_restartable`, signed by a paired device's approval key, single-use nonce, timestamp window |
+
+It never runs a shell and never takes a path, a command or a unit file from a
+request. `restart` and `journal` only accept Kamu's own units (and
+`services.watch` for journal). `config-apply` checks the rules with `nft -c`,
+compares against the diff the operator reviewed, writes atomically, restarts
+what changed, and restores the old files if a unit doesn't come back. Its
+unit has only `CAP_NET_ADMIN` and `CAP_DAC_READ_SEARCH`, no network, and can
+write only to the config and unit folders. The terminal can't approve actions:
+there is no approval verb on either socket.
 
 ## Reporting a problem
 

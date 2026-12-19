@@ -16,6 +16,9 @@ CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/etc/kamu /etc/systemd/system
+# Single-use nonces of signed app requests.
+StateDirectory=kamu-helper
+StateDirectoryMode=0700
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

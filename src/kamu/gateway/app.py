@@ -24,6 +24,7 @@ from kamu.gateway.core import Gateway
 from kamu.gateway.server import serve
 from kamu.store.audit import AuditLog
 from kamu.store.state import StateStore
+from kamu.system.probe import system_probe
 from kamu.tools.base import ToolProvider
 from kamu.tools.builtin import BuiltinProvider
 from kamu.tools.mcp_adapter import McpProvider
@@ -89,6 +90,8 @@ def build_gateway(
         state=StateStore(rt.state_dir / "state.db"),
         audit=AuditLog(rt.state_dir / "audit.db", log_content=cfg.gateway.log_content),
         devices=DeviceRegistry(rt.device_registry),
+        system_probe=lambda: system_probe(cfg),
+        config_problems=problems,
     )
 
 

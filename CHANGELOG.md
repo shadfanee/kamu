@@ -28,3 +28,9 @@ Deployments pin a tag; read this before bumping.
 - Append-only, hash-chained audit log with no content by default.
 - `kamu-chat`, `kamu-ctl` (status, stop, resume, model load/unload, audit, config check/diff/render),
   `kamu-dev`, and a shared contract script (`docs/contract-script.json`).
+- `kamu-helper`: root helper with a fixed list of verbs, SO_PEERCRED group checks, signed app
+  requests with persistent nonces, config and policy apply with diff check, nft check and rollback,
+  and locked sections that only the installer can change.
+- `kamu-ctl services|restart|journal|users|firewall reload|config apply|policy apply`.
+- System probe (units, listening ports and their owners, users and groups, VRAM) for the
+  `system` message and the panel.

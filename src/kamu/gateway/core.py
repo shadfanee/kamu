@@ -97,6 +97,7 @@ class Gateway:
     devices: DeviceRegistry
     clock: Callable[[], float] = time.time
     system_probe: Callable[[], dict[str, Any]] | None = None
+    config_problems: list[str] = field(default_factory=list)
 
     conns: set[Conn] = field(default_factory=set)
     inflight: dict[str, Inflight] = field(default_factory=dict)
@@ -177,7 +178,7 @@ class Gateway:
             case m.StatusRequest():
                 conn.send(self.status())
             case m.SystemRequest():
-                conn.send(self.system())
+                self._spawn(self._send_system(conn))
             case m.ModelLoad():
                 self._spawn(self._model_load(conn, msg.device_id))
             case m.ModelUnload():
@@ -226,8 +227,12 @@ class Gateway:
             **extra,
         )
 
-    def system(self) -> m.System:
-        probe = self.system_probe() if self.system_probe else {}
+    async def _send_system(self, conn: Conn) -> None:
+        probe = await asyncio.to_thread(self.system_probe) if self.system_probe else {}
+        conn.send(self.system(probe))
+
+    def system(self, probe: dict[str, Any] | None = None) -> m.System:
+        probe = probe or {}
         srv = self.cfg.model.server
         tps = getattr(self.backend, "last_tokens_per_second", None)
         return m.System(
@@ -242,8 +247,9 @@ class Gateway:
                 "flags": list(srv.args) if srv else [],
                 "context_window": self.cfg.model.context_window,
                 "last_tokens_per_second": round(tps, 1) if isinstance(tps, float) else None,
+                "gpu": probe.get("gpu", []),
             },
-            config_ok=bool(probe.get("config_ok", True)),
+            config_ok=not self.config_problems,
             versions={"kamu": __version__, **probe.get("versions", {})},
         )
 

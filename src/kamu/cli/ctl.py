@@ -226,6 +226,163 @@ def cmd_config_render(a: argparse.Namespace) -> int:
     return 0
 
 
+# ---- helper subcommands (privileged actions, admin group) ---------------------------
+
+
+def helper_socket(a: argparse.Namespace) -> str:
+    if a.helper_socket:
+        return str(a.helper_socket)
+    from kamu.config.load import ConfigError, load_config
+
+    try:
+        return load_config(a.config).helper.admin_socket
+    except ConfigError:
+        from kamu.config.schema import Helper
+
+        return Helper().admin_socket
+
+
+async def _helper(a: argparse.Namespace, verb: str, **args: Any) -> Any:
+    from kamu.helper.client import HelperFailed, HelperUnavailable, helper_request
+
+    try:
+        return await helper_request(helper_socket(a), verb, **args)
+    except HelperUnavailable as e:
+        raise SystemExit(f"kamu-ctl: {e}") from None
+    except HelperFailed as e:
+        raise SystemExit(clean(e.render())) from None
+
+
+def _size(n: Any) -> str:
+    if not isinstance(n, int):
+        return "-"
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return str(n)
+
+
+def format_services(st: dict[str, Any]) -> str:
+    lines = ["SERVICES"]
+    for u in st.get("services", []):
+        extra = []
+        if u.get("memory_bytes"):
+            extra.append(_size(u["memory_bytes"]))
+        if u.get("restarts"):
+            extra.append(f"{u['restarts']} restarts")
+        state = f"{u.get('state')}/{u.get('sub')}" if u.get("sub") else str(u.get("state"))
+        if u.get("load") == "not-found":
+            state = "not installed"
+        lines.append(f"  {clean(str(u.get('unit'))):32} {clean(state):22} {clean(', '.join(extra))}")
+    if st.get("containers"):
+        lines.append("CONTAINERS")
+        for c in st["containers"]:
+            health = f" ({c['health']})" if c.get("health") else ""
+            lines.append(f"  {clean(str(c.get('label'))):32} {clean(str(c.get('state')))}{clean(health)}")
+    if st.get("ports"):
+        lines.append("PORTS")
+        for p in st["ports"]:
+            if p.get("listening"):
+                who = ", ".join(p.get("users") or [])
+                where = ", ".join(p.get("addresses") or [])
+                flag = "  EXPOSED beyond loopback!" if p.get("exposed") else ""
+                flag += "  unexpected owner" if p.get("unexpected_owner") else ""
+                lines.append(f"  {p['port']:<6} {clean(str(p.get('label'))):28} {clean(where)} ({clean(who)}){flag}")
+            else:
+                lines.append(f"  {p['port']:<6} {clean(str(p.get('label'))):28} not listening")
+    for g in st.get("gpu", []):
+        lines.append(
+            f"GPU {g['card']}: VRAM {_size(g['vram_used_bytes'])} / {_size(g['vram_total_bytes'])}"
+            + (f", busy {g['busy_percent']}%" if g.get("busy_percent") is not None else "")
+        )
+    return "\n".join(lines)
+
+
+async def cmd_services(a: argparse.Namespace) -> int:
+    from kamu.helper.client import HelperUnavailable, helper_request
+
+    try:
+        st = await helper_request(helper_socket(a), "status")
+    except HelperUnavailable:
+        # Without the helper: everything but container states.
+        from kamu.config.load import load_config
+        from kamu.system import probe
+
+        cfg = load_config(a.config)
+        st = await asyncio.to_thread(probe.system_probe, cfg)
+    print(json.dumps(st, indent=2) if a.json else format_services(st))
+    return 0
+
+
+async def cmd_restart(a: argparse.Namespace) -> int:
+    await _helper(a, "restart", unit=a.unit)
+    print(f"restarted {a.unit}")
+    return 0
+
+
+async def cmd_journal(a: argparse.Namespace) -> int:
+    r = await _helper(a, "journal", unit=a.unit, lines=a.lines)
+    print(clean(r["text"]), end="")
+    return 0
+
+
+async def cmd_users(a: argparse.Namespace) -> int:
+    r = await _helper(a, "user-check")
+    for row in r["users"]:
+        if "group" in row:
+            members = ", ".join(row.get("members", [])) if row.get("exists") else "MISSING"
+            lines = f"group {row['group']}: {members or '(no members)'}"
+        elif not row.get("exists"):
+            lines = f"user {row['user']} ({row['role']}): MISSING"
+        else:
+            lines = f"user {row['user']} ({row['role']}): uid {row['uid']}, groups {', '.join(row['groups'])}"
+        print(clean(lines))
+    for w in r["warnings"]:
+        print(f"warning: {clean(w)}")
+    for e in r["errors"]:
+        print(f"error: {clean(e)}")
+    return 1 if r["errors"] else 0
+
+
+async def cmd_firewall(a: argparse.Namespace) -> int:
+    await _helper(a, "firewall-reload")
+    print("firewall rules checked and reloaded")
+    return 0
+
+
+async def cmd_apply(a: argparse.Namespace, kind: str) -> int:
+    """Show what would change, ask, then apply through the helper (which can roll back)."""
+    import hashlib
+    from pathlib import Path
+
+    text = await asyncio.to_thread(Path(a.file).read_text, encoding="utf-8")
+    plan = await _helper(a, f"{kind}-check", toml=text)
+    if not plan["changed"]:
+        print("No changes.")
+        return 0
+    print(clean(plan["diff"]))
+    print(f"Files: {len(plan['changed'])}. Restarts: {', '.join(plan['restart']) or 'none'}.")
+    if not a.yes:
+        answer = await asyncio.to_thread(input, "Apply these changes? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Not applied.")
+            return 1
+    r = await _helper(
+        a, f"{kind}-apply", toml=text, expect_diff_sha256=hashlib.sha256(plan["diff"].encode()).hexdigest()
+    )
+    print(f"Applied. Restarted: {', '.join(r['restarted']) or 'nothing'}.")
+    return 0
+
+
+async def cmd_config_apply(a: argparse.Namespace) -> int:
+    return await cmd_apply(a, "config")
+
+
+async def cmd_policy_apply(a: argparse.Namespace) -> int:
+    return await cmd_apply(a, "policy")
+
+
 # ---- main ---------------------------------------------------------------------------
 
 
@@ -235,6 +392,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--config", help="path to kamu.toml (default: $KAMU_CONFIG or /etc/kamu/kamu.toml)")
     ap.add_argument("--socket", help="gateway CLI socket (default: from kamu.toml)")
+    ap.add_argument("--helper-socket", help="helper admin socket (default: from kamu.toml)")
     ap.add_argument("--version", action="version", version=f"kamu {__version__}")
     sub = ap.add_subparsers(dest="cmd")
 
@@ -264,6 +422,26 @@ def build_parser() -> argparse.ArgumentParser:
     p = csub.add_parser("render", help="write generated files under a directory for review")
     p.add_argument("out")
     p.add_argument("--templates", help="template override directory")
+    p = csub.add_parser("apply", help="install a new kamu.toml through the helper (shows the diff first)")
+    p.add_argument("file")
+    p.add_argument("--yes", action="store_true", help="don't ask")
+
+    polp = sub.add_parser("policy", help="install a new tool policy through the helper")
+    psub = polp.add_subparsers(dest="policy_cmd", required=True)
+    p = psub.add_parser("apply", help="check, show the diff, then install and restart the gateway")
+    p.add_argument("file")
+    p.add_argument("--yes", action="store_true", help="don't ask")
+
+    p = sub.add_parser("services", help="units, containers, ports and VRAM")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("restart", help="restart one of services.restartable (helper)")
+    p.add_argument("unit")
+    p = sub.add_parser("journal", help="recent log lines of one of kamu's units (helper)")
+    p.add_argument("unit")
+    p.add_argument("-n", "--lines", type=int, default=100)
+    sub.add_parser("users", help="check service users and groups (helper)")
+    fw = sub.add_parser("firewall", help="check and reload the nftables rules (helper)")
+    fw.add_argument("action", choices=["reload"])
     return ap
 
 
@@ -274,11 +452,24 @@ def main(argv: list[str] | None = None) -> None:
         from kamu.panel.app import run_panel
 
         sys.exit(run_panel(a))
-    if a.cmd == "config":
+    if a.cmd == "config" and a.config_cmd != "apply":
         fn = {"check": cmd_config_check, "diff": cmd_config_diff, "render": cmd_config_render}[a.config_cmd]
         sys.exit(fn(a))
-    coro = {"status": cmd_status, "stop": cmd_stop, "resume": cmd_resume, "model": cmd_model, "audit": cmd_audit}[a.cmd]
+    coros = {
+        "status": cmd_status,
+        "stop": cmd_stop,
+        "resume": cmd_resume,
+        "model": cmd_model,
+        "audit": cmd_audit,
+        "services": cmd_services,
+        "restart": cmd_restart,
+        "journal": cmd_journal,
+        "users": cmd_users,
+        "firewall": cmd_firewall,
+        "config": cmd_config_apply,
+        "policy": cmd_policy_apply,
+    }
     try:
-        sys.exit(asyncio.run(coro(a)))
+        sys.exit(asyncio.run(coros[a.cmd](a)))
     except KeyboardInterrupt:
         sys.exit(130)

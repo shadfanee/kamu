@@ -36,6 +36,7 @@ dev = [
 kamu-gateway = "kamu.gateway.app:main"
 kamu-chat = "kamu.cli.chat:main"
 kamu-ctl = "kamu.cli.ctl:main"
+kamu-helper = "kamu.helper.app:main"
 kamu-dev = "kamu.devmode:main"
 kamu-fake-model = "kamu.fakes.fake_model:main"
 kamu-fake-mcp = "kamu.fakes.fake_mcp:main"
