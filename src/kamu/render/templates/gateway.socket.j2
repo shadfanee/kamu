@@ -1,0 +1,17 @@
+# {{ header }}
+# kamu {{ version }}
+[Unit]
+Description=Kamu gateway socket for the companion app API
+
+[Socket]
+ListenStream={{ gateway.socket }}
+FileDescriptorName=gateway
+SocketUser={{ u.gateway }}
+SocketGroup={{ u.app_group }}
+SocketMode={{ gateway.socket_mode }}
+DirectoryMode=0755
+RemoveOnStop=yes
+Service={{ s.gateway_unit }}
+
+[Install]
+WantedBy=sockets.target

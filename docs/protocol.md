@@ -1,0 +1,394 @@
+# Kamu socket protocol
+
+Version 1. This document is normative for the gateway and for any client (the
+companion app's API, `kamu-chat`, `kamu-ctl`). Signing test vectors are in
+[`test-vectors.json`](test-vectors.json).
+
+## Transport
+
+* Unix stream sockets. Two of them:
+  * the **main socket** (`gateway.socket`), group `users.app_group`, mode 0660,
+    used by the companion app's API;
+  * the optional **CLI socket** (`gateway.cli.path`), group `users.cli_group`,
+    mode 0660, used by `kamu-chat` and `kamu-ctl`.
+  Both speak the same protocol. Socket permissions decide who may connect; the
+  gateway decides what each socket may do (see [Message permissions](#message-permissions)).
+* Newline-delimited JSON: one UTF-8 JSON object per line, ending with `\n`.
+  A line may be at most 1 MiB. A longer line gets `error {code: "too_large"}`
+  and the connection is closed.
+* Every message has a `type` field. **Receivers ignore fields they don't
+  know.** Senders always include required fields.
+* Clients may connect, disconnect and reconnect at any time, and several
+  clients may be connected at once. The gateway never blocks on a slow
+  client: if a client can't keep up, the gateway drops that connection.
+* On connect, the gateway sends a `status` message.
+
+## Identifiers
+
+`conversation_id`, `message_id`, `device_id` and `approval_id` match
+`^[A-Za-z0-9_.:-]{1,128}$`. Clients choose `conversation_id` and `message_id`
+(a UUID is fine). The gateway chooses `approval_id`. `device_id` for the CLI
+socket is any label, conventionally `cli`.
+
+## Client → Kamu
+
+### `user_message`
+
+```json
+{"type": "user_message", "conversation_id": "c-7f3a", "message_id": "m-0001", "device_id": "phone-1", "text": "Anything important in my email today?"}
+```
+
+Starts a reply. `text` is 1 to 100 000 characters. One reply per
+conversation runs at a time; a second `user_message` for a conversation with a
+reply in progress gets `error {code: "busy", message_id}`.
+
+### `approval_decision`
+
+```json
+{"type": "approval_decision", "approval_id": "apr_01HZX3T5Q9", "device_id": "phone-1", "decision": "approve", "action_hash": "6b22757e04cae3807cf7a9a71f7d08bf1106f1f7f4fb8e47ec35dbde7155382a", "timestamp": 1767225600, "signature": "<base64 of the 64-byte r||s>"}
+```
+
+Answers an Act-tier `approval_request`. See [Signed approvals](#signed-approvals).
+`decision` is `approve` or `deny`. `timestamp` is Unix seconds (integer).
+Never sent for drafts.
+
+### `stop`
+
+```json
+{"type": "stop", "device_id": "phone-1"}
+```
+
+Disables every tool at once and cancels tool calls in flight. Persists across
+restarts. Chat keeps working without tools. Followed by `status` (with
+`tools.stopped: true`) and `notify {kind: "stopped"}` to every client.
+
+### `status_request`
+
+```json
+{"type": "status_request"}
+```
+
+Answered with `status`.
+
+### `model_load` / `model_unload`
+
+```json
+{"type": "model_load", "device_id": "phone-1"}
+{"type": "model_unload", "device_id": "phone-1"}
+```
+
+Warm up the model now, or unload it now (freeing GPU memory). Answered with
+`status` as the model state changes. Backends that can't do this answer
+`error {code: "unsupported"}`. Unloading while a reply is streaming cancels
+that reply.
+
+### `system_request`
+
+```json
+{"type": "system_request"}
+```
+
+Answered with `system`.
+
+### `cancel`
+
+```json
+{"type": "cancel", "message_id": "m-0001"}
+```
+
+Cancels a reply in progress (for example Ctrl-C in `kamu-chat`). The reply
+ends with `error {code: "cancelled", message_id}`.
+
+### `resume` (CLI socket only)
+
+```json
+{"type": "resume"}
+```
+
+Turns tools back on after `stop`. Followed by `status` and
+`notify {kind: "resumed"}`. On the main socket it gets
+`error {code: "forbidden"}`: **the app can stop but never resume.**
+
+### `audit_request` (CLI socket only)
+
+```json
+{"type": "audit_request", "since": 1767225600, "limit": 50}
+```
+
+Answered with `audit`. `since` (Unix seconds) is optional; `limit` is 1-1000,
+default 50.
+
+## Kamu → client
+
+### `status`
+
+```json
+{
+  "type": "status",
+  "model": "asleep",
+  "tools": {
+    "stopped": false,
+    "health": {"mail.list_accounts": "ok", "mail.recent_messages": "ok", "kamu.draft_reply": "ok"},
+    "servers": {"mail": "ok"},
+    "warnings": ["mail offers send_message, which the policy marks Never"]
+  },
+  "mail": {"state": "ok", "checked_at": 1767225600, "summary": [{"email": "user@example.com", "status": "ok"}]}
+}
+```
+
+* `model`: `asleep` (not loaded), `waking` (loading), `ready`, or `unknown`
+  (backend can't tell).
+* `tools.health`: per qualified tool name offered by policy. `tools.servers`:
+  per MCP server. Values: `ok`, `degraded`, `error`, `unknown`.
+* `tools.warnings`: human-readable start-up and policy warnings.
+* Extra keys: each MCP server with a `status_key` in `kamu.toml` adds an
+  object under that key: `state`, `checked_at` (Unix seconds) and `summary`
+  (the server's `status_tool` result, parsed as JSON when possible, lists cut
+  to 20 items and strings to 200 characters; cached for
+  `status_cache_seconds`). A deployment can name the key whatever its client
+  expects.
+
+Sent on connect, on every change (model state, Stop, server health) and in
+reply to `status_request`. During a reply: when the model is asleep, the
+gateway sends `status` with `model: "waking"` at once, then `model: "ready"`
+when the first token arrives.
+
+### `token`
+
+```json
+{"type": "token", "message_id": "m-0001", "text": "You have "}
+```
+
+A piece of the reply text, in order.
+
+### `reasoning` (optional)
+
+```json
+{"type": "reasoning", "message_id": "m-0001", "text": "The user wants…"}
+```
+
+The model's reasoning. Only sent when `gateway.show_reasoning` is on. Never
+stored in context.
+
+### `message_done`
+
+```json
+{"type": "message_done", "message_id": "m-0001", "conversation_id": "c-7f3a"}
+```
+
+The reply is complete. If a cap or timeout stopped it, the reply text says so
+(for example "I stopped after 8 tool calls.") and `message_done` still
+follows.
+
+### `approval_request`
+
+Act tier:
+
+```json
+{
+  "type": "approval_request",
+  "approval_id": "apr_01HZX3T5Q9",
+  "summary": "Flag message m1 as done",
+  "action": {"tool": "mail.set_flag", "arguments": {"message_id": "m1", "flag": "done"}},
+  "tier": "act",
+  "expires_at": 1767225900,
+  "conversation_id": "c-7f3a",
+  "message_id": "m-0001",
+  "tainted": true
+}
+```
+
+Draft tier (read-only card; never answered):
+
+```json
+{
+  "type": "approval_request",
+  "approval_id": "drf_01HZX3V2K1",
+  "summary": "Draft reply to teacher@example.edu",
+  "action": {"tool": "kamu.draft_reply", "arguments": {"to": "teacher@example.edu", "subject": "Re: Homework 3", "body": "Thanks, I'll submit by Friday."}},
+  "tier": "draft",
+  "expires_at": 1767225900,
+  "conversation_id": "c-7f3a",
+  "message_id": "m-0001",
+  "tainted": true
+}
+```
+
+* `action` is exactly what will run: `tool` (qualified name) and
+  `arguments`. Its hash is what the device signs.
+* `expires_at`: Unix seconds, `gateway.approval_ttl` (default 300) after it
+  was raised.
+* `tainted: true` means untrusted content (an email body, a web page) was in
+  the conversation when this was produced, so it may have been influenced by
+  it. Show that to the user.
+* Sent to the client that sent the `user_message` and to every client on the
+  main socket (so a request started from the terminal can be approved on the
+  phone). **There is no way to approve from the terminal.**
+
+An Act-tier call never holds the reply open. The model is told the action is
+waiting for approval and finishes its reply. After a verified approval, the
+gateway runs the stored action and sends
+`notify {kind: "action_done" | "action_failed", ref_id: approval_id}`. After a
+deny or expiry it sends `notify {kind: "action_denied" | "action_expired",
+ref_id: approval_id}`. The outcome is added to the conversation context.
+
+### `notify`
+
+```json
+{"type": "notify", "kind": "stopped", "ref_id": null}
+```
+
+Kinds: `stopped`, `resumed`, `action_done`, `action_failed`, `action_denied`,
+`action_expired`, `approval_rejected` (a decision failed verification;
+`ref_id` is the approval id), `reply_ready` (a reply finished after its client
+disconnected; `ref_id` is the message id), `config_warning`.
+
+### `error`
+
+```json
+{"type": "error", "code": "busy", "message_id": "m-0002"}
+```
+
+Codes: `bad_request`, `forbidden`, `too_large`, `busy`, `model_unavailable`,
+`timeout`, `cancelled`, `unsupported`, `approval_rejected`, `internal`. An
+`error` with a `message_id` ends that reply; no `message_done` follows. An
+optional `detail` string may explain; it never contains secrets or message
+content.
+
+### `system`
+
+```json
+{
+  "type": "system",
+  "services": [{"unit": "kamu.service", "active": "active", "sub": "running", "since": 1767225000}],
+  "ports": [{"port": 5790, "purpose": "llama-swap", "listening": true, "address": "127.0.0.1"}],
+  "users": [{"name": "agent", "exists": true, "shell": "/usr/sbin/nologin", "groups": ["agent"], "drift": []}],
+  "model_detail": {"id": "local-model", "state": "asleep", "ttl": 600, "flags": ["-ngl", "99"], "last_tokens_per_second": 41.7},
+  "config_ok": true,
+  "versions": {"kamu": "0.1.0"}
+}
+```
+
+A read-only summary for the control panel. Fields inside each list item may
+grow; clients ignore what they don't know. Never contains secrets.
+
+### `audit` (CLI socket only)
+
+```json
+{"type": "audit", "events": [{"ts": 1767225600.12, "event": "tool_call", "conversation_id": "c-7f3a", "tool": "mail.recent_messages", "tier": "read", "decision": "allow", "outcome": "ok", "duration_ms": 182, "args_sha256": "…"}], "head": "9f2c…"}
+```
+
+`head` is the hash-chain head of the audit log.
+
+## Message ordering
+
+For one `message_id`: zero or more `token` / `reasoning` / `approval_request`
+messages, then exactly one `message_done` or `error`. `status` and `notify`
+may arrive at any time.
+
+If the client that sent a `user_message` disconnects, the reply still
+completes and is stored in context, and `notify {kind: "reply_ready"}` is sent
+to the main socket.
+
+## Message permissions
+
+| Message | Main socket | CLI socket |
+| --- | --- | --- |
+| `user_message`, `approval_decision`, `stop`, `status_request`, `model_load`, `model_unload`, `system_request`, `cancel` | yes | yes (but see below) |
+| `resume`, `audit_request` | `forbidden` | yes |
+
+`approval_decision` is accepted on both sockets but only counts if its
+signature verifies against a registered device's approval key; `kamu-chat`
+has no way to produce one.
+
+## Signed approvals
+
+### Canonical JSON
+
+`action_hash` is the lowercase hex SHA-256 of the canonical JSON encoding of
+`action`, as UTF-8 bytes. Canonical JSON:
+
+1. Values are objects, arrays, strings, integers, `true`, `false`, `null`.
+   **Non-integer numbers are not allowed** (send them as strings).
+2. Integers are in [-(2^53-1), 2^53-1], written in base 10, with a leading
+   `-` for negatives, no leading zeros, no `+`, no fraction, no exponent.
+3. Object keys are unique and sorted by Unicode code point (compare the keys
+   as sequences of code points, not UTF-16 code units).
+4. No whitespace outside strings.
+5. In strings, only these are escaped: `"` as `\"`, `\` as `\\`, U+0008 as
+   `\b`, U+0009 `\t`, U+000A `\n`, U+000C `\f`, U+000D `\r`, and any other
+   U+0000 to U+001F as `\u00xx` with lowercase hex. Everything else,
+   including `/`, U+007F and all non-ASCII characters, is written as is in
+   UTF-8. Unpaired surrogates are not allowed.
+
+This matches RFC 8785 (JCS) for every value allowed here, except that keys
+are ordered by code point rather than by UTF-16 code unit. The two only
+differ for keys mixing characters above U+FFFF with characters in
+U+E000..U+FFFF.
+
+### Keys
+
+Each paired device has two P-256 keys in the device registry:
+
+* `device_key` identifies the device to the companion app's API. **It is
+  never accepted for approvals.**
+* `approval_key` (on the phone, kept in the Secure Enclave behind Face ID)
+  signs approvals and control requests.
+
+Public keys are standard base64 (RFC 4648 section 4, with padding) of the
+65-byte uncompressed X9.63 point `04 || X || Y`.
+
+### Signature
+
+The device signs the UTF-8 bytes of
+
+```
+approve|<approval_id>|<action_hash>|<decision>|<timestamp>
+```
+
+with ECDSA P-256 over SHA-256. The signature is standard base64 of the 64-byte
+raw `r || s` (32 bytes each, big-endian). DER encoding is not accepted.
+
+### What the gateway checks
+
+In this order, rejecting on the first failure (`notify {kind:
+"approval_rejected"}` plus `error {code: "approval_rejected"}` to the sender,
+with the reason in `detail`):
+
+1. The `approval_id` names a pending approval (`unknown_approval`).
+2. It is Act tier; drafts can't be decided (`not_decidable`).
+3. It isn't already decided (`already_decided`).
+4. It hasn't expired (`expired`).
+5. `decision` is `approve` or `deny` (`bad_decision`).
+6. The device is in the registry (`unknown_device`) and not revoked
+   (`revoked_device`).
+7. `action_hash` equals the hash of the **stored** action (`hash_mismatch`).
+8. `timestamp` is within `gateway.approval_clock_skew` seconds (default 120)
+   of the gateway's clock and not after `expires_at`
+   (`timestamp_out_of_window`).
+9. The signature verifies with the device's `approval_key`
+   (`bad_signature`).
+
+Then the gateway marks the approval decided (so it can't be replayed) and, on
+`approve`, runs exactly the stored action. It never runs anything the model
+generates after the request was raised.
+
+### Control requests (helper)
+
+The privileged helper accepts a few signed requests from the companion app
+(restart of the gateway or model unit). The device signs
+
+```
+control|<verb>|<target>|<timestamp>|<nonce>
+```
+
+with the same approval key and encoding. `nonce` matches
+`^[A-Za-z0-9_-]{16,64}$` and is single-use; `timestamp` must be within
+`helper.request_window` seconds.
+
+## Contract test
+
+`tests/test_contract.py` runs a scripted conversation against the gateway
+with the fake model and fake MCP server. The companion app runs the same
+script against its mock gateway. The script lives in
+[`contract-script.json`](contract-script.json).

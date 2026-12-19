@@ -1,0 +1,586 @@
+"""Typed schema for ``kamu.toml``, the single source of truth for a deployment.
+
+Every port, address, user, group, path, unit name, model flag and tool that kamu
+or its generated files use comes from here. Values that end up in generated
+systemd units, nftables rules or llama-swap config are validated strictly so
+that a config value can never inject extra directives or shell syntax.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from pathlib import PurePosixPath
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
+
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
+
+# --- reusable constrained types -------------------------------------------
+
+_NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]{0,200}\.(service|socket|target|timer)$")
+_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]*$")
+_SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9_.,:=/+@%-]+$")
+_SIZE_RE = re.compile(r"^[1-9][0-9]*[KMGT]?$")
+_ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]*=[A-Za-z0-9_.,:=/+@%-]*$")
+_TOOLKEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
+_CRED_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def _check_name(v: str) -> str:
+    if not _NAME_RE.fullmatch(v):
+        raise ValueError(f"{v!r} is not a valid user or group name (lowercase, max 32 chars)")
+    if v == "root":
+        raise ValueError("root is not allowed here")
+    return v
+
+
+def _check_path(v: str) -> str:
+    if not _SAFE_PATH_RE.fullmatch(v):
+        raise ValueError(
+            f"{v!r} must be an absolute path using only letters, digits and ._/@+- "
+            "(no spaces, quotes or shell characters)"
+        )
+    parts = PurePosixPath(v).parts
+    if ".." in parts or "." in parts:
+        raise ValueError(f"{v!r} must not contain '.' or '..' components")
+    if v != "/" and v.endswith("/"):
+        raise ValueError(f"{v!r} must not end with '/'")
+    return v
+
+
+def _check_unit(v: str) -> str:
+    if not _UNIT_RE.fullmatch(v):
+        raise ValueError(f"{v!r} is not a valid systemd unit name (e.g. kamu.service)")
+    return v
+
+
+def _check_size(v: str) -> str:
+    if not _SIZE_RE.fullmatch(v):
+        raise ValueError(f"{v!r} is not a size like 512M or 8G")
+    return v
+
+
+def _check_cred(v: str) -> str:
+    if not _CRED_RE.fullmatch(v):
+        raise ValueError(f"{v!r} is not a valid credential name")
+    return v
+
+
+Name = Annotated[str, AfterValidator(_check_name)]
+SafePath = Annotated[str, AfterValidator(_check_path)]
+UnitName = Annotated[str, AfterValidator(_check_unit)]
+Size = Annotated[str, AfterValidator(_check_size)]
+CredName = Annotated[str, AfterValidator(_check_cred)]
+Port = Annotated[int, Field(ge=1, le=65535)]
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+def parse_hostport(v: str) -> tuple[str, int]:
+    """Parse ``host:port`` where host is an IPv4 literal or ``[v6]`` literal."""
+    if v.startswith("["):
+        host, _, rest = v[1:].partition("]")
+        if not rest.startswith(":"):
+            raise ValueError(f"{v!r} is not [ipv6]:port")
+        port_s = rest[1:]
+    else:
+        host, sep, port_s = v.rpartition(":")
+        if not sep:
+            raise ValueError(f"{v!r} is not host:port")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError as e:
+        raise ValueError(f"{v!r}: host must be an IP address literal, not a name") from e
+    if not port_s.isdigit() or not 1 <= int(port_s) <= 65535:
+        raise ValueError(f"{v!r}: port must be 1-65535")
+    return host, int(port_s)
+
+
+def _check_hostport(v: str) -> str:
+    parse_hostport(v)
+    return v
+
+
+HostPort = Annotated[str, AfterValidator(_check_hostport)]
+
+
+# --- sections -------------------------------------------------------------
+
+
+class Deployment(_Model):
+    """Free-form label for this deployment, shown in status and the panel."""
+
+    name: Annotated[str, Field(pattern=r"^[A-Za-z0-9 ._-]{1,64}$")] = "kamu"
+
+
+class Users(_Model):
+    """System users and groups. kamu never creates them; deployments do."""
+
+    model: Name = "llm"
+    gateway: Name = "agent"
+    cli_group: Name = "kamu-cli"
+    admin_group: Name = "kamu-admin"
+    app_group: Name = "app-api"
+    model_groups: tuple[Name, ...] = ("render", "video")
+    # The human operator's login user. Firewall guards may refer to it as "@operator".
+    operator: Name | None = None
+
+    @model_validator(mode="after")
+    def _distinct(self) -> Users:
+        if self.model == self.gateway:
+            raise ValueError("users.model and users.gateway must be different users")
+        groups = [self.cli_group, self.admin_group, self.app_group]
+        if len(set(groups)) != len(groups):
+            raise ValueError("cli_group, admin_group and app_group must all be different")
+        if self.operator in (self.model, self.gateway):
+            raise ValueError("users.operator must not be the model or gateway user")
+        return self
+
+
+class Paths(_Model):
+    config_dir: SafePath = "/etc/kamu"
+    config_file: SafePath = "/etc/kamu/kamu.toml"
+    policy: SafePath = "/etc/kamu/policy.toml"
+    system_prompt: SafePath = "/etc/kamu/system-prompt.md"
+    device_registry: SafePath = "/etc/kamu-app/devices.json"
+    state_dir: SafePath = "/var/lib/kamu"
+    kamu_bin_dir: SafePath = "/opt/kamu/bin"
+    llama_server: SafePath = "/opt/llama.cpp/bin/llama-server"
+    llama_swap: SafePath = "/opt/llama-swap/llama-swap"
+    model_state_dir: SafePath = "/var/lib/llm"
+    llama_swap_config: SafePath = "/etc/kamu/llama-swap.yaml"
+    nftables_file: SafePath = "/etc/kamu/nftables-kamu.nft"
+    nft: SafePath = "/usr/sbin/nft"
+    systemd_dir: SafePath = "/etc/systemd/system"
+    template_dir: SafePath | None = None
+    credstore: SafePath = "/etc/credstore.encrypted"
+
+    @field_validator("state_dir", "model_state_dir")
+    @classmethod
+    def _under_var_lib(cls, v: str) -> str:
+        # systemd's StateDirectory= is relative to /var/lib.
+        if not v.startswith("/var/lib/") or v.count("/") < 3:
+            raise ValueError(f"{v!r} must be a directory under /var/lib/")
+        return v
+
+
+class ReservedPort(_Model):
+    """A port owned by something else on this machine. kamu never assigns it."""
+
+    port: Port
+    owner: Annotated[str, Field(pattern=r"^[A-Za-z0-9 ._():-]{1,64}$")]
+
+
+class Network(_Model):
+    llama_swap_listen: HostPort = "127.0.0.1:5790"
+    llama_server_port_start: Port = 5800
+    llama_server_port_end: Port = 5809
+    reserved: tuple[ReservedPort, ...] = ()
+
+    @field_validator("llama_swap_listen")
+    @classmethod
+    def _loopback(cls, v: str) -> str:
+        host, _ = parse_hostport(v)
+        if not ipaddress.ip_address(host).is_loopback:
+            raise ValueError("llama_swap_listen must be a loopback address")
+        return v
+
+    @model_validator(mode="after")
+    def _range(self) -> Network:
+        if self.llama_server_port_end < self.llama_server_port_start:
+            raise ValueError("llama_server_port_end must be >= llama_server_port_start")
+        return self
+
+    @property
+    def llama_swap_port(self) -> int:
+        return parse_hostport(self.llama_swap_listen)[1]
+
+    @property
+    def llama_server_ports(self) -> range:
+        return range(self.llama_server_port_start, self.llama_server_port_end + 1)
+
+
+class CliSocket(_Model):
+    enabled: bool = False
+    path: SafePath = "/run/kamu/cli.sock"
+
+
+class Gateway(_Model):
+    socket: SafePath = "/run/kamu/gateway.sock"
+    socket_mode: Annotated[str, Field(pattern=r"^0[0-7]{3}$")] = "0660"
+    cli: CliSocket = CliSocket()
+    max_tool_calls: Annotated[int, Field(ge=0, le=64)] = 8
+    request_timeout: Annotated[float, Field(gt=0, le=3600)] = 300
+    tool_timeout: Annotated[float, Field(gt=0, le=600)] = 30
+    tool_result_max_chars: Annotated[int, Field(ge=256, le=1_000_000)] = 12_000
+    show_reasoning: bool = False
+    log_content: bool = False
+    approval_ttl: Annotated[int, Field(ge=30, le=3600)] = 300
+    approval_clock_skew: Annotated[int, Field(ge=5, le=600)] = 120
+    toolset: str = "default"
+    cli_toolset: str | None = None
+
+    @field_validator("socket_mode")
+    @classmethod
+    def _no_world(cls, v: str) -> str:
+        if int(v, 8) & 0o007:
+            raise ValueError("socket_mode must not grant access to 'other'")
+        return v
+
+
+class Context(_Model):
+    max_age_days: Annotated[int, Field(ge=0, le=365)] = 7
+    # 0 means: derive from model.context_window minus reserve_tokens.
+    max_tokens: Annotated[int, Field(ge=0)] = 0
+    reserve_tokens: Annotated[int, Field(ge=256)] = 8192
+    max_turns: Annotated[int, Field(ge=1, le=10_000)] = 200
+
+
+# Flags kamu sets itself. A deployment must not pass them in model.server.args.
+MANAGED_FLAGS: frozenset[str] = frozenset(
+    {"-m", "--model", "-hf", "-hfr", "--hf-repo", "-hff", "--hf-file", "--port", "--host", "-mu", "--model-url"}
+)
+
+
+class ModelServer(_Model):
+    """Present when kamu should render llama-swap config and the model unit."""
+
+    model_file: SafePath
+    args: tuple[str, ...] = ()
+    env: tuple[str, ...] = ()
+    ttl: Annotated[int, Field(ge=0)] = 600
+    health_check_timeout: Annotated[int, Field(ge=15, le=3600)] = 300
+    log_level: Literal["debug", "info", "warn", "error"] = "info"
+
+    @field_validator("args")
+    @classmethod
+    def _args(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        for a in v:
+            if not _SAFE_ARG_RE.fullmatch(a):
+                raise ValueError(
+                    f"model.server.args: {a!r} contains characters that are not allowed "
+                    "(letters, digits and _.,:=/+@%- only)"
+                )
+        return v
+
+    @field_validator("env")
+    @classmethod
+    def _env(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        for e in v:
+            if not _ENV_RE.fullmatch(e):
+                raise ValueError(f"model.server.env: {e!r} must look like NAME=value with safe characters")
+        return v
+
+    @model_validator(mode="after")
+    def _managed(self) -> ModelServer:
+        for a in self.args:
+            flag = a.split("=", 1)[0]
+            if flag in MANAGED_FLAGS:
+                raise ValueError(
+                    f"model.server.args must not contain {flag}: kamu sets the model path, host and port itself"
+                )
+        return self
+
+
+class ModelCfg(_Model):
+    backend: Literal["openai", "llama-swap"] = "llama-swap"
+    id: Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]{1,64}$")] = "default"
+    # Defaults to http://<network.llama_swap_listen> for the llama-swap backend.
+    base_url: str | None = None
+    context_window: Annotated[int, Field(ge=512)] = 8192
+    api_key_credential: CredName | None = None
+    request_params: dict[str, str | int | float | bool] = Field(default_factory=dict)
+    connect_timeout: Annotated[float, Field(gt=0)] = 10
+    server: ModelServer | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def _url(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        u = urlsplit(v)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            raise ValueError("model.base_url must be an http(s) URL")
+        if u.username or u.password:
+            raise ValueError("model.base_url must not contain credentials; use api_key_credential")
+        return v.rstrip("/")
+
+
+class McpServer(_Model):
+    name: Annotated[str, Field(pattern=_TOOLKEY_RE.pattern)]
+    transport: Literal["http", "stdio"] = "http"
+    url: str | None = None
+    command: tuple[str, ...] = ()
+    bearer_credential: CredName | None = None
+    timeout: Annotated[float, Field(gt=0, le=600)] = 20
+    # Output from this server is untrusted data unless explicitly marked trusted.
+    untrusted: bool = True
+    # Report this server's health in status under this key, using status_tool.
+    status_key: Annotated[str, Field(pattern=_TOOLKEY_RE.pattern)] | None = None
+    status_tool: str | None = None
+    status_cache_seconds: Annotated[int, Field(ge=1, le=3600)] = 60
+    allow_remote: bool = False
+
+    @model_validator(mode="after")
+    def _transport(self) -> McpServer:
+        if self.transport == "http":
+            if not self.url:
+                raise ValueError(f"mcp server {self.name!r}: transport 'http' needs url")
+            u = urlsplit(self.url)
+            if u.scheme not in ("http", "https") or not u.hostname:
+                raise ValueError(f"mcp server {self.name!r}: url must be http(s)")
+            if u.username or u.password:
+                raise ValueError(f"mcp server {self.name!r}: url must not contain credentials")
+            if not self.allow_remote:
+                try:
+                    loopback = ipaddress.ip_address(u.hostname).is_loopback
+                except ValueError:
+                    loopback = u.hostname == "localhost"
+                if not loopback:
+                    raise ValueError(
+                        f"mcp server {self.name!r}: url is not loopback; set allow_remote = true if intended"
+                    )
+            if self.command:
+                raise ValueError(f"mcp server {self.name!r}: command is only for transport 'stdio'")
+        else:
+            if not self.command:
+                raise ValueError(f"mcp server {self.name!r}: transport 'stdio' needs command")
+            if self.url:
+                raise ValueError(f"mcp server {self.name!r}: url is only for transport 'http'")
+        if (self.status_key is None) != (self.status_tool is None):
+            raise ValueError(f"mcp server {self.name!r}: set both status_key and status_tool, or neither")
+        return self
+
+    @property
+    def port(self) -> int | None:
+        if not self.url:
+            return None
+        u = urlsplit(self.url)
+        return u.port or (443 if u.scheme == "https" else 80)
+
+
+class Container(_Model):
+    """A container to show in the panel (read-only)."""
+
+    engine: Literal["docker", "podman"] = "docker"
+    name: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
+    label: str | None = None
+
+
+class Services(_Model):
+    gateway_unit: UnitName = "kamu.service"
+    gateway_socket_unit: UnitName = "kamu.socket"
+    cli_socket_unit: UnitName = "kamu-cli.socket"
+    model_unit: UnitName = "kamu-llm.service"
+    helper_unit: UnitName = "kamu-helper.service"
+    helper_admin_socket_unit: UnitName = "kamu-helper-admin.socket"
+    helper_app_socket_unit: UnitName = "kamu-helper-app.socket"
+    firewall_unit: UnitName = "kamu-firewall.service"
+    # Extra units to show in the panel (e.g. a companion app's API service).
+    watch: tuple[UnitName, ...] = ()
+    containers: tuple[Container, ...] = ()
+    # Units the operator may restart from the panel / helper.
+    restartable: tuple[UnitName, ...] = ("kamu.service", "kamu-llm.service")
+    # Units a paired app may restart (with a signed request). Must be a subset of
+    # restartable and of {gateway_unit, model_unit}.
+    app_restartable: tuple[UnitName, ...] = ("kamu.service", "kamu-llm.service")
+
+    @model_validator(mode="after")
+    def _subsets(self) -> Services:
+        own = {self.gateway_unit, self.model_unit, self.firewall_unit, *self.watch}
+        for u in self.restartable:
+            if u not in own:
+                raise ValueError(f"services.restartable: {u} is not one of kamu's units or services.watch")
+            if u == self.helper_unit:
+                raise ValueError("the helper cannot restart itself")
+        for u in self.app_restartable:
+            if u not in self.restartable:
+                raise ValueError(f"services.app_restartable: {u} must also be in services.restartable")
+            if u not in (self.gateway_unit, self.model_unit):
+                raise ValueError("services.app_restartable may only contain the gateway and model units")
+        return self
+
+
+class FirewallGuard(_Model):
+    """Only the listed users may open new TCP connections to this port from this machine."""
+
+    port: Port
+    # User names, or "@operator", "@gateway", "@model" for the users in [users].
+    users: tuple[str, ...]
+    label: Annotated[str, Field(pattern=r"^[A-Za-z0-9 ._():-]{1,64}$")]
+
+    @field_validator("users")
+    @classmethod
+    def _users(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        if not v:
+            raise ValueError("a guard must allow at least one user")
+        for u in v:
+            if u in ("@operator", "@gateway", "@model"):
+                continue
+            _check_name(u)
+        return v
+
+
+class Firewall(_Model):
+    enabled: bool = True
+    table: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,30}$")] = "kamu"
+    allow_root: bool = True
+    # Rules for llama-swap and llama-server ports are generated automatically.
+    guards: tuple[FirewallGuard, ...] = ()
+
+
+class UnitLimits(_Model):
+    memory_max: Size | None = None
+    memory_high: Size | None = None
+    tasks_max: Annotated[int, Field(ge=16)] | None = None
+
+
+class ModelUnit(UnitLimits):
+    device_allow: tuple[str, ...] = ("/dev/kfd rw", "char-drm rw")
+    # GPU runtimes JIT-compile kernels/shaders into executable memory.
+    memory_deny_write_execute: bool = False
+
+    @field_validator("device_allow")
+    @classmethod
+    def _dev(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        for d in v:
+            if not re.fullmatch(r"(/dev/[A-Za-z0-9/_-]+|char-[a-z0-9_-]+|block-[a-z0-9_-]+) [rwm]{1,3}", d):
+                raise ValueError(f"units.model.device_allow: {d!r} is not '<device> <rwm>'")
+        return v
+
+
+class Units(_Model):
+    gateway: UnitLimits = UnitLimits(memory_max="1G", tasks_max=256)
+    model: ModelUnit = ModelUnit()
+    helper: UnitLimits = UnitLimits(memory_max="256M", tasks_max=64)
+
+
+class Helper(_Model):
+    admin_socket: SafePath = "/run/kamu-helper/admin.sock"
+    app_socket: SafePath = "/run/kamu-helper/app.sock"
+    app_enabled: bool = False
+    request_window: Annotated[int, Field(ge=10, le=600)] = 60
+    systemctl: SafePath = "/usr/bin/systemctl"
+    journalctl: SafePath = "/usr/bin/journalctl"
+    journal_lines_max: Annotated[int, Field(ge=10, le=5000)] = 500
+
+
+class KamuConfig(_Model):
+    deployment: Deployment = Deployment()
+    users: Users = Users()
+    paths: Paths = Paths()
+    network: Network = Network()
+    gateway: Gateway = Gateway()
+    context: Context = Context()
+    model: ModelCfg = ModelCfg()
+    mcp: tuple[McpServer, ...] = ()
+    services: Services = Services()
+    firewall: Firewall = Firewall()
+    units: Units = Units()
+    helper: Helper = Helper()
+
+    @model_validator(mode="after")
+    def _cross(self) -> KamuConfig:
+        names = [m.name for m in self.mcp]
+        if len(set(names)) != len(names):
+            raise ValueError("mcp server names must be unique")
+        if "kamu" in names:
+            raise ValueError("'kamu' is reserved for built-in tools")
+        keys = [m.status_key for m in self.mcp if m.status_key]
+        if len(set(keys)) != len(keys):
+            raise ValueError("mcp status_key values must be unique")
+        for key in keys:
+            if key in ("model", "tools", "servers"):
+                raise ValueError(f"mcp status_key {key!r} clashes with a built-in status field")
+        self._check_ports()
+        self._check_guards()
+        if self.model.backend == "llama-swap" and self.model.server is None and self.model.base_url is None:
+            # Not an error: the operator may run llama-swap themselves at llama_swap_listen.
+            pass
+        sockets = {self.gateway.socket, self.gateway.cli.path, self.helper.admin_socket, self.helper.app_socket}
+        if len(sockets) != 4:
+            raise ValueError("gateway, cli and helper socket paths must all be different")
+        return self
+
+    def _check_ports(self) -> None:
+        net = self.network
+        own: dict[int, str] = {net.llama_swap_port: "network.llama_swap_listen"}
+        for p in net.llama_server_ports:
+            if p in own:
+                raise ValueError(f"port {p}: llama_swap_listen is inside the llama-server port range")
+            own[p] = "network.llama_server_port range"
+        reserved = {r.port: r.owner for r in net.reserved}
+        for p, what in own.items():
+            if p in reserved:
+                raise ValueError(f"port {p} ({what}) is reserved for {reserved[p]}")
+        for m in self.mcp:
+            if m.port is not None and m.port in own and m.allow_remote is False:
+                raise ValueError(f"mcp server {m.name!r} uses port {m.port}, which kamu assigns to {own[m.port]}")
+        ports_in_use = set(own)
+        for g in self.firewall.guards:
+            if g.port in ports_in_use:
+                raise ValueError(
+                    f"firewall guard {g.label!r}: port {g.port} is one of kamu's own ports; "
+                    "rules for those are generated automatically"
+                )
+        guard_ports = [g.port for g in self.firewall.guards]
+        if len(set(guard_ports)) != len(guard_ports):
+            raise ValueError("each firewall guard port may appear only once")
+
+    def _check_guards(self) -> None:
+        for g in self.firewall.guards:
+            if "@operator" in g.users and self.users.operator is None:
+                raise ValueError(f"firewall guard {g.label!r} uses @operator but users.operator is not set")
+
+    # -- derived values ----------------------------------------------------
+
+    def resolve_user(self, u: str) -> str:
+        if u == "@operator":
+            assert self.users.operator is not None
+            return self.users.operator
+        if u == "@gateway":
+            return self.users.gateway
+        if u == "@model":
+            return self.users.model
+        return u
+
+    @property
+    def model_base_url(self) -> str:
+        if self.model.base_url:
+            return self.model.base_url
+        host, port = parse_hostport(self.network.llama_swap_listen)
+        if ":" in host:
+            host = f"[{host}]"
+        return f"http://{host}:{port}"
+
+    @property
+    def context_max_tokens(self) -> int:
+        if self.context.max_tokens:
+            return self.context.max_tokens
+        return max(512, self.model.context_window - self.context.reserve_tokens)
+
+    @property
+    def all_units(self) -> tuple[str, ...]:
+        s = self.services
+        units = [s.gateway_unit, s.gateway_socket_unit]
+        if self.gateway.cli.enabled:
+            units.append(s.cli_socket_unit)
+        if self.model.server is not None:
+            units.append(s.model_unit)
+        units += [s.helper_unit, s.helper_admin_socket_unit]
+        if self.helper.app_enabled:
+            units.append(s.helper_app_socket_unit)
+        if self.firewall.enabled:
+            units.append(s.firewall_unit)
+        return tuple(units)

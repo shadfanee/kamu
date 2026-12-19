@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# CI only: render the example config and check the nftables rules parse.
+# Needs root (run under sudo on a throwaway runner). Creates the example users.
+set -euo pipefail
+for u in llm agent alice; do id "$u" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin "$u"; done
+out=$(mktemp)
+uv run python -c "
+from kamu.config.load import load_config
+from kamu.render import render_bundle
+cfg = load_config('examples/kamu.example.toml')
+print(next(f.content for f in render_bundle(cfg) if f.kind == 'nftables'))
+" >"$out"
+nft -c -f "$out"
+echo "nftables rules parse"

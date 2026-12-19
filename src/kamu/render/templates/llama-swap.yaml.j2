@@ -1,0 +1,25 @@
+# {{ header }}
+# kamu {{ version }}
+healthCheckTimeout: {{ srv.health_check_timeout }}
+logLevel: {{ srv.log_level }}
+startPort: {{ n.llama_server_port_start }}
+sendLoadingState: false
+models:
+  "{{ cfg.model.id }}":
+    cmd: |
+      {{ p.llama_server }}
+      -m {{ srv.model_file }}
+      --host {{ server_host }}
+      --port ${PORT}
+{% for line in arg_lines %}
+      {{ line }}
+{% endfor %}
+    proxy: "http://{{ '[::1]' if server_host == '::1' else server_host }}:${PORT}"
+    checkEndpoint: /health
+    ttl: {{ srv.ttl }}
+{% if srv.env %}
+    env:
+{% for e in srv.env %}
+      - "{{ e }}"
+{% endfor %}
+{% endif %}

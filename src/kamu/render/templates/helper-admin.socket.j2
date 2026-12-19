@@ -1,0 +1,17 @@
+# {{ header }}
+# kamu {{ version }}
+[Unit]
+Description=Kamu helper socket for operators (group {{ u.admin_group }})
+
+[Socket]
+ListenStream={{ helper.admin_socket }}
+FileDescriptorName=admin
+SocketUser=root
+SocketGroup={{ u.admin_group }}
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+Service={{ s.helper_unit }}
+
+[Install]
+WantedBy=sockets.target

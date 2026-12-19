@@ -1,0 +1,33 @@
+# Python / tooling
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Never commit secrets, state or models
+*.token
+*.key
+*.pem
+credentials/
+*.cred
+.env
+.env.*
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.db-wal
+*.gguf
+*.safetensors
+
+# Local overrides
+*.local.toml
+local/
+.dev/

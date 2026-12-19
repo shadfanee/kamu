@@ -1,0 +1,233 @@
+"""Socket protocol messages. The normative description is docs/protocol.md.
+
+Newline-delimited JSON. Every message is an object with a ``type`` field.
+Receivers ignore unknown fields; senders always include required fields.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
+MAX_LINE_BYTES = 1 << 20  # 1 MiB
+
+Id = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.:-]{1,128}$")]
+
+
+class _In(BaseModel):
+    # Inbound: ignore unknown fields (forward compatible), but strict types.
+    model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
+
+
+class _Out(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+# ---- client -> kamu ---------------------------------------------------------
+
+
+class UserMessage(_In):
+    type: Literal["user_message"]
+    conversation_id: Id
+    message_id: Id
+    device_id: Id
+    text: Annotated[str, Field(min_length=1, max_length=100_000)]
+
+
+class ApprovalDecision(_In):
+    type: Literal["approval_decision"]
+    approval_id: Id
+    device_id: Id
+    decision: Literal["approve", "deny"]
+    action_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    timestamp: Annotated[int, Field(ge=0)]
+    signature: Annotated[str, Field(max_length=200)]
+
+
+class Stop(_In):
+    type: Literal["stop"]
+    device_id: Id
+
+
+class StatusRequest(_In):
+    type: Literal["status_request"]
+
+
+class ModelLoad(_In):
+    type: Literal["model_load"]
+    device_id: Id
+
+
+class ModelUnload(_In):
+    type: Literal["model_unload"]
+    device_id: Id
+
+
+class SystemRequest(_In):
+    type: Literal["system_request"]
+
+
+# CLI socket only.
+class Resume(_In):
+    type: Literal["resume"]
+
+
+class AuditRequest(_In):
+    type: Literal["audit_request"]
+    since: Annotated[int, Field(ge=0)] | None = None
+    limit: Annotated[int, Field(ge=1, le=1000)] = 50
+
+
+class Cancel(_In):
+    """Cancel the in-flight reply for a message (e.g. Ctrl-C in kamu-chat)."""
+
+    type: Literal["cancel"]
+    message_id: Id
+
+
+Inbound = Annotated[
+    UserMessage
+    | ApprovalDecision
+    | Stop
+    | StatusRequest
+    | ModelLoad
+    | ModelUnload
+    | SystemRequest
+    | Resume
+    | AuditRequest
+    | Cancel,
+    Field(discriminator="type"),
+]
+INBOUND: TypeAdapter[Inbound] = TypeAdapter(Inbound)
+
+APP_TYPES = frozenset(
+    {
+        "user_message",
+        "approval_decision",
+        "stop",
+        "status_request",
+        "model_load",
+        "model_unload",
+        "system_request",
+        "cancel",
+    }
+)
+CLI_ONLY_TYPES = frozenset({"resume", "audit_request"})
+
+
+# ---- kamu -> client ---------------------------------------------------------
+
+ModelState = Literal["asleep", "waking", "ready", "unknown"]
+Health = Literal["ok", "degraded", "error", "unknown"]
+
+
+class ToolsStatus(_Out):
+    stopped: bool
+    # Per qualified tool name.
+    health: dict[str, Health]
+    # Per MCP server name.
+    servers: dict[str, Health]
+    warnings: tuple[str, ...] = ()
+
+
+class ServerSummary(_Out):
+    """A configured MCP server's status-tool result, reported under its status_key."""
+
+    state: Health
+    checked_at: int | None = None
+    summary: Any = None
+
+
+class Status(BaseModel):
+    """``status``. Extra keys are the configured status keys (e.g. a mail server)."""
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+    type: Literal["status"] = "status"
+    model: ModelState
+    tools: ToolsStatus
+
+
+class System(_Out):
+    type: Literal["system"] = "system"
+    services: list[dict[str, Any]]
+    ports: list[dict[str, Any]]
+    users: list[dict[str, Any]]
+    model_detail: dict[str, Any]
+    config_ok: bool
+    versions: dict[str, str]
+
+
+class Token(_Out):
+    type: Literal["token"] = "token"
+    message_id: str
+    text: str
+
+
+class Reasoning(_Out):
+    """Only sent when gateway.show_reasoning is on."""
+
+    type: Literal["reasoning"] = "reasoning"
+    message_id: str
+    text: str
+
+
+class MessageDone(_Out):
+    type: Literal["message_done"] = "message_done"
+    message_id: str
+    conversation_id: str
+
+
+class ApprovalRequest(_Out):
+    type: Literal["approval_request"] = "approval_request"
+    approval_id: str
+    summary: str
+    action: dict[str, Any]
+    tier: Literal["act", "draft"]
+    expires_at: int
+    conversation_id: str | None = None
+    message_id: str | None = None
+    # True if untrusted content was in the conversation when this was produced.
+    tainted: bool = False
+
+
+class Notify(_Out):
+    type: Literal["notify"] = "notify"
+    kind: str
+    ref_id: str | None = None
+
+
+class Error(_Out):
+    type: Literal["error"] = "error"
+    code: str
+    message_id: str | None = None
+    detail: str | None = None
+
+
+class Audit(_Out):
+    type: Literal["audit"] = "audit"
+    events: list[dict[str, Any]]
+    head: str | None = None
+
+
+Outbound = Status | System | Token | Reasoning | MessageDone | ApprovalRequest | Notify | Error | Audit
+
+
+def encode(msg: BaseModel) -> bytes:
+    return msg.model_dump_json(exclude_none=True).encode("utf-8") + b"\n"
+
+
+class ErrorCode:
+    BAD_REQUEST = "bad_request"
+    FORBIDDEN = "forbidden"
+    TOO_LARGE = "too_large"
+    BUSY = "busy"
+    MODEL_UNAVAILABLE = "model_unavailable"
+    TIMEOUT = "timeout"
+    TOOL_CAP = "tool_call_cap"
+    STOPPED = "tools_stopped"
+    APPROVAL_REJECTED = "approval_rejected"
+    INTERNAL = "internal"
+    CANCELLED = "cancelled"
+    UNSUPPORTED = "unsupported"

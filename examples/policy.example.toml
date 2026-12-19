@@ -1,0 +1,38 @@
+# policy.toml: which tools the model may use, and at which tier.
+#
+# This is an allowlist. A tool with no entry here is Never: it is not offered
+# to the model, and calls to it are refused even if the model invents the name.
+#
+# Tool names are qualified: "<mcp server name>.<tool name>" for MCP tools (the
+# server name comes from [[mcp]] in kamu.toml) and "kamu.<tool>" for built-ins.
+#
+# Tiers:
+#   read  - runs on its own and is logged
+#   draft - returns text shown to you as a read-only card; nothing leaves the machine
+#   act   - runs only after a signed approval from a registered device (5 minutes)
+#   never - never offered and cannot be unlocked. List dangerous tools explicitly
+#           as never: kamu then warns loudly if a server offers them.
+#
+# The gateway must be able to read this file but not write it.
+
+version = 1
+
+[tools."mail.list_accounts"]
+tier = "read"
+
+[tools."mail.recent_messages"]
+tier = "read"
+# Optional: a smaller limit than gateway.tool_result_max_chars for this tool.
+max_result_chars = 8000
+
+[tools."kamu.draft_reply"]
+tier = "draft"
+
+[tools."mail.send_message"]
+tier = "never"
+
+# Toolsets: which tools are offered for a request. kamu.toml's
+# gateway.toolset / gateway.cli_toolset pick one per socket. Without a
+# [toolsets] table, "default" is every non-never tool above.
+[toolsets]
+default = ["mail.list_accounts", "mail.recent_messages", "kamu.draft_reply"]

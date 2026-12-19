@@ -1,0 +1,72 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked
+      - name: Lint
+        run: |
+          uv run ruff check src tests
+          uv run ruff format --check src tests
+      - name: Type check
+        run: uv run mypy
+      - name: Tests
+        run: uv run pytest -q
+
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: sudo apt-get update -q && sudo apt-get install -y -q nftables
+      - name: Generated nftables rules parse
+        run: sudo env "PATH=$PATH" scripts/ci-nft-check.sh
+      - name: Generated systemd units pass systemd-analyze verify
+        run: |
+          out=$(mktemp -d)
+          uv run python -c "
+          import sys
+          from pathlib import Path
+          from kamu.config.load import load_config
+          from kamu.render import render_bundle
+          for f in render_bundle(load_config('examples/kamu.example.toml')):
+              if f.kind == 'systemd':
+                  (Path(sys.argv[1]) / Path(f.path).name).write_text(f.content)
+          " "$out"
+          # Unknown-directive and syntax errors fail; missing binaries/users on the runner are expected.
+          systemd-analyze verify "$out"/*.service "$out"/*.socket 2>&1 | tee verify.log || true
+          if grep -E "Unknown (key|section)|Failed to parse|Invalid" verify.log; then exit 1; fi
+
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Personal-data scan (whole history)
+        env:
+          KAMU_PERSONAL_PATTERNS: ${{ secrets.KAMU_PERSONAL_PATTERNS }}
+        run: scripts/check-personal-data.sh --history
+      - name: Secret scan (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

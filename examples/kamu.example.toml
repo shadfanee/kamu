@@ -1,0 +1,237 @@
+# kamu.toml: the single source of truth for one Kamu deployment.
+#
+# Every port, address, user, group, path, unit name, model flag and tool lives
+# here. llama-swap config, systemd units and nftables rules are generated from
+# this file by `kamu-ctl config apply`; never edit those by hand.
+#
+# Values shown are examples. Keys you leave out take the default shown in the
+# comment. Check a file with: kamu-ctl config check --config <path>
+#
+# Secrets never go in this file. Name a credential instead; the gateway reads
+# it from $CREDENTIALS_DIRECTORY/<name> (systemd LoadCredentialEncrypted=).
+
+[deployment]
+# Label shown in status and the control panel. Default "kamu".
+name = "example"
+
+[users]
+# System users. kamu never creates them; your deployment scripts do.
+# The model server runs as this user (default "llm").
+model = "llm"
+# The gateway runs as this user (default "agent").
+gateway = "agent"
+# Members may use the terminal client socket (default "kamu-cli").
+cli_group = "kamu-cli"
+# Members may use the control panel and the privileged helper (default "kamu-admin").
+# Treat membership as close to root: see docs/security.md.
+admin_group = "kamu-admin"
+# The companion app's API runs in this group; it owns the main gateway socket (default "app-api").
+app_group = "app-api"
+# Extra groups for the model user, for GPU access (default ["render", "video"]).
+model_groups = ["render", "video"]
+# Your login user. Firewall guards can refer to it as "@operator". Optional.
+operator = "alice"
+
+[paths]
+# Where kamu.toml, the policy and the system prompt live (root-owned).
+config_dir = "/etc/kamu"
+config_file = "/etc/kamu/kamu.toml"
+# Tiers for every tool. Readable by the gateway user, writable only by root.
+policy = "/etc/kamu/policy.toml"
+system_prompt = "/etc/kamu/system-prompt.md"
+# Paired devices for signed approvals (root-owned, readable by the gateway user).
+device_registry = "/etc/kamu-app/devices.json"
+# Gateway state: SQLite for context, approvals, audit log. Must be under /var/lib/.
+state_dir = "/var/lib/kamu"
+# Where kamu's executables are installed (kamu-gateway, kamu-helper).
+kamu_bin_dir = "/opt/kamu/bin"
+# Model server binaries.
+llama_server = "/opt/llama.cpp/bin/llama-server"
+llama_swap = "/opt/llama-swap/llama-swap"
+# The model user's home/state directory. Must be under /var/lib/.
+model_state_dir = "/var/lib/llm"
+# Generated files.
+llama_swap_config = "/etc/kamu/llama-swap.yaml"
+nftables_file = "/etc/kamu/nftables-kamu.nft"
+nft = "/usr/sbin/nft"
+systemd_dir = "/etc/systemd/system"
+# Optional directory of template overrides (same file names as kamu's templates).
+# template_dir = "/etc/kamu/templates"
+# Where encrypted systemd credentials are stored.
+credstore = "/etc/credstore.encrypted"
+
+[network]
+# llama-swap listens here. Must be a loopback address (default "127.0.0.1:5790").
+llama_swap_listen = "127.0.0.1:5790"
+# llama-swap gives each llama-server a port from this range (default 5800-5809).
+llama_server_port_start = 5800
+llama_server_port_end = 5809
+# Ports owned by other services on this machine. kamu refuses to assign them.
+reserved = [
+  { port = 7100, owner = "example mail MCP server" },
+  { port = 7180, owner = "example mail web UI" },
+]
+
+[gateway]
+# Main socket, used by the companion app's API (group users.app_group).
+socket = "/run/kamu/gateway.sock"
+# Mode for both sockets. Never grants access to "other" (default "0660").
+socket_mode = "0660"
+# Maximum tool calls per request, including malformed ones (default 8).
+max_tool_calls = 8
+# Overall time limit for one request, in seconds (default 300).
+request_timeout = 300
+# Time limit for one tool call, in seconds (default 30).
+tool_timeout = 30
+# Tool results longer than this are truncated before the model sees them (default 12000).
+tool_result_max_chars = 12000
+# Stream the model's reasoning to clients (default false). Reasoning is never stored.
+show_reasoning = false
+# Log message and tool content in the audit log (default false). Leave off.
+log_content = false
+# Approval requests expire after this many seconds (default 300).
+approval_ttl = 300
+# Allowed difference between a device's signature timestamp and this clock (default 120).
+approval_clock_skew = 120
+# Toolset (from the policy) offered on the main socket and the CLI socket.
+toolset = "default"
+# cli_toolset = "default"
+
+[gateway.cli]
+# A second socket for kamu-chat and kamu-ctl (group users.cli_group).
+# Only this socket accepts "resume". Default: disabled.
+enabled = true
+path = "/run/kamu/cli.sock"
+
+[context]
+# Conversation turns older than this are deleted (default 7).
+max_age_days = 7
+# Token budget for stored context. 0 = model.context_window - reserve_tokens.
+max_tokens = 0
+# Room kept free for the system prompt, tools and the reply (default 8192).
+reserve_tokens = 8192
+# Hard cap on stored turns per conversation (default 200).
+max_turns = 200
+
+[model]
+# "llama-swap" (reports asleep/waking/ready and can unload) or "openai"
+# (any OpenAI-compatible endpoint: llama-server, Ollama, vLLM, LM Studio).
+backend = "llama-swap"
+# Model id sent in requests; also the llama-swap model key.
+id = "local-model"
+# Defaults to http://<network.llama_swap_listen> for the llama-swap backend.
+# base_url = "http://127.0.0.1:5790"
+# Context window the model server is started with.
+context_window = 32768
+# Credential name holding an API key, for endpoints that need one. Optional.
+# api_key_credential = "model-api-key"
+# Extra fields sent in every chat request. Optional.
+# request_params = { max_tokens = 4096 }
+connect_timeout = 10
+
+# When present, kamu renders the llama-swap config and model unit.
+[model.server]
+model_file = "/var/lib/llm/models/model.gguf"
+# llama-server flags, one string per token. kamu adds -m, --host and --port.
+args = [
+  "-ngl", "99",
+  "-c", "32768",
+  "-np", "1",
+  "-fa", "on",
+  "--jinja",
+  "--reasoning-format", "deepseek",
+  "--temp", "0.7",
+]
+# Environment for llama-server, NAME=value. Optional.
+# env = ["HIP_VISIBLE_DEVICES=0"]
+# Unload the model after this many idle seconds; 0 = never (default 600).
+ttl = 600
+# Seconds llama-swap waits for a model to become healthy (default 300).
+health_check_timeout = 300
+log_level = "info"
+
+# MCP servers. Tool names are qualified as "<name>.<tool>" in the policy.
+[[mcp]]
+name = "mail"
+transport = "http"
+url = "http://127.0.0.1:7100/mcp"
+# Credential holding the bearer token. Optional.
+bearer_credential = "mail-mcp-token"
+# Seconds per call (default 20).
+timeout = 20
+# Output is untrusted data unless you set this to false (default true).
+untrusted = true
+# Report this server in status under "mail", from this tool's result (cached).
+status_key = "mail"
+status_tool = "list_accounts"
+status_cache_seconds = 60
+
+# A stdio server example:
+# [[mcp]]
+# name = "notes"
+# transport = "stdio"
+# command = ["/usr/local/bin/notes-mcp", "--read-only"]
+
+[services]
+gateway_unit = "kamu.service"
+gateway_socket_unit = "kamu.socket"
+cli_socket_unit = "kamu-cli.socket"
+model_unit = "kamu-llm.service"
+helper_unit = "kamu-helper.service"
+helper_admin_socket_unit = "kamu-helper-admin.socket"
+helper_app_socket_unit = "kamu-helper-app.socket"
+firewall_unit = "kamu-firewall.service"
+# Extra units to show in the control panel.
+watch = []
+# Containers to show in the control panel (read-only).
+containers = [{ engine = "docker", name = "mail-mcp-1", label = "mail MCP" }]
+# Units the operator may restart from the panel.
+restartable = ["kamu.service", "kamu-llm.service"]
+# Units a paired app may restart with a signed request (gateway and model only).
+app_restartable = ["kamu.service", "kamu-llm.service"]
+
+[firewall]
+# Generate and load an nftables table restricting local access to ports.
+enabled = true
+table = "kamu"
+# Root may always connect (for debugging). Default true.
+allow_root = true
+
+# Rules for llama-swap (gateway user) and llama-server ports (gateway and
+# model users) are generated automatically. Add guards for other services.
+[[firewall.guards]]
+port = 7100
+users = ["@gateway"]
+label = "mail MCP"
+
+[[firewall.guards]]
+port = 7180
+users = ["@operator"]
+label = "mail web UI (no login)"
+
+[units.gateway]
+memory_max = "1G"
+tasks_max = 256
+
+[units.model]
+# Size for weights kept in RAM, page cache from mmap, and buffers.
+memory_max = "16G"
+# GPU device nodes the model server may open.
+device_allow = ["/dev/kfd rw", "char-drm rw"]
+# Keep false for GPU runtimes that JIT-compile (ROCm, Vulkan).
+memory_deny_write_execute = false
+
+[units.helper]
+memory_max = "256M"
+tasks_max = 64
+
+[helper]
+admin_socket = "/run/kamu-helper/admin.sock"
+app_socket = "/run/kamu-helper/app.sock"
+# Accept signed requests from the companion app (default false).
+app_enabled = false
+# Signed requests older or newer than this many seconds are refused (default 60).
+request_window = 60
+systemctl = "/usr/bin/systemctl"
+journalctl = "/usr/bin/journalctl"
+journal_lines_max = 500

@@ -1,0 +1,25 @@
+#!{{ p.nft }} -f
+# {{ header }}
+# kamu {{ version }}
+#
+# Restricts which local users may open new TCP connections to these ports.
+# The rules run in the output hook before NAT (priority -150), so they match
+# the address the client asked for and also cover container addresses that a
+# published port forwards to. They apply to connections from this machine to
+# the port at any address.
+
+table inet {{ cfg.firewall.table }}
+delete table inet {{ cfg.firewall.table }}
+
+table inet {{ cfg.firewall.table }} {
+	chain output {
+		type filter hook output priority -150; policy accept;
+		ct state established,related accept
+{% for r in fw_rules %}
+
+		# {{ r.label }}
+		tcp dport {{ r.ports }} meta skuid {{ r.users }} accept
+		tcp dport {{ r.ports }} counter reject with tcp reset
+{% endfor %}
+	}
+}

@@ -1,0 +1,206 @@
+"""Load and validate kamu.toml and the policy file with readable errors."""
+
+from __future__ import annotations
+
+import grp
+import os
+import pwd
+import re
+import subprocess
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from kamu.config.policy import Policy, Tier
+from kamu.config.schema import KamuConfig
+
+DEFAULT_CONFIG = "/etc/kamu/kamu.toml"
+
+
+class ConfigError(Exception):
+    """A config or policy file is missing, unreadable or invalid."""
+
+    def __init__(self, source: str, problems: list[str]) -> None:
+        self.source = source
+        self.problems = problems
+        super().__init__(f"{source}: " + "; ".join(problems))
+
+    def render(self) -> str:
+        lines = [f"{self.source} is not valid:"]
+        lines += [f"  - {p}" for p in self.problems]
+        return "\n".join(lines)
+
+
+def _format_validation(e: ValidationError) -> list[str]:
+    out = []
+    for err in e.errors():
+        loc = ".".join(str(p) for p in err["loc"]) or "(top level)"
+        msg = err["msg"].removeprefix("Value error, ")
+        if err["type"] == "extra_forbidden":
+            msg = "unknown key (check spelling against examples/kamu.example.toml)"
+        out.append(f"{loc}: {msg}")
+    return out
+
+
+def _read_toml(path: Path) -> dict[str, object]:
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        raise ConfigError(str(path), ["file not found"]) from None
+    except PermissionError:
+        raise ConfigError(str(path), ["permission denied"]) from None
+    try:
+        return tomllib.loads(raw.decode("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        raise ConfigError(str(path), [f"not valid TOML: {e}"]) from None
+
+
+def config_path(explicit: str | None = None) -> Path:
+    return Path(explicit or os.environ.get("KAMU_CONFIG") or DEFAULT_CONFIG)
+
+
+def parse_config(text: str, source: str = "kamu.toml") -> KamuConfig:
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(source, [f"not valid TOML: {e}"]) from None
+    try:
+        return KamuConfig.model_validate(data)
+    except ValidationError as e:
+        raise ConfigError(source, _format_validation(e)) from None
+
+
+def load_config(path: str | Path | None = None) -> KamuConfig:
+    p = config_path(str(path) if path else None)
+    data = _read_toml(p)
+    try:
+        return KamuConfig.model_validate(data)
+    except ValidationError as e:
+        raise ConfigError(str(p), _format_validation(e)) from None
+
+
+def load_policy(path: str | Path) -> Policy:
+    p = Path(path)
+    data = _read_toml(p)
+    try:
+        return Policy.model_validate(data)
+    except ValidationError as e:
+        raise ConfigError(str(p), _format_validation(e)) from None
+
+
+def check_policy_against_config(cfg: KamuConfig, policy: Policy) -> list[str]:
+    """Problems where the policy names servers the config doesn't define."""
+    servers = {m.name for m in cfg.mcp} | {"kamu"}
+    problems = []
+    for name, rule in policy.tools.items():
+        server = name.partition(".")[0]
+        if server not in servers and rule.tier is not Tier.NEVER:
+            problems.append(f"policy tool {name!r}: no MCP server named {server!r} in kamu.toml")
+    for ts in {cfg.gateway.toolset, cfg.gateway.cli_toolset or cfg.gateway.toolset}:
+        if policy.toolsets and ts not in policy.toolsets:
+            problems.append(f"toolset {ts!r} (from [gateway]) is not defined in the policy")
+    return problems
+
+
+# --- checks against the machine ------------------------------------------
+
+
+@dataclass
+class HostReport:
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+
+_FLAG_RE = re.compile(r"(?<![A-Za-z0-9-])(-{1,2}[A-Za-z][A-Za-z0-9-]*)")
+
+
+def llama_server_flags(binary: str, timeout: float = 30) -> set[str]:
+    """Every flag spelling mentioned in ``llama-server --help``."""
+    out = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=timeout, check=False)
+    text = out.stdout + out.stderr
+    return set(_FLAG_RE.findall(text))
+
+
+def check_host(cfg: KamuConfig, *, check_binary: bool = True) -> HostReport:
+    """Validate config values against the machine: users, groups, files, flags."""
+    r = HostReport()
+    u = cfg.users
+    for name in [u.model, u.gateway] + ([u.operator] if u.operator else []):
+        try:
+            pw = pwd.getpwnam(name)
+        except KeyError:
+            r.errors.append(f"user {name!r} does not exist")
+            continue
+        if pw.pw_uid == 0:
+            r.errors.append(f"user {name!r} has uid 0")
+        if name in (u.model, u.gateway) and pw.pw_shell not in (
+            "/usr/sbin/nologin",
+            "/sbin/nologin",
+            "/bin/false",
+            "/usr/bin/false",
+        ):
+            r.warnings.append(f"user {name!r} has a login shell ({pw.pw_shell})")
+    for group in [u.cli_group, u.admin_group, u.app_group, *u.model_groups]:
+        try:
+            grp.getgrnam(group)
+        except KeyError:
+            r.errors.append(f"group {group!r} does not exist")
+    for g in cfg.firewall.guards:
+        for user in g.users:
+            name = cfg.resolve_user(user)
+            try:
+                pwd.getpwnam(name)
+            except KeyError:
+                r.errors.append(f"firewall guard {g.label!r}: user {name!r} does not exist")
+    # Service users must not be in privileged groups.
+    privileged = {"sudo", "wheel", "adm", "docker", "lxd", "disk", "shadow", "root"}
+    for name in (u.model, u.gateway):
+        try:
+            pw = pwd.getpwnam(name)
+        except KeyError:
+            continue
+        member_of = {gr.gr_name for gr in grp.getgrall() if name in gr.gr_mem}
+        bad = member_of & privileged
+        if bad:
+            r.errors.append(f"user {name!r} is in privileged group(s): {', '.join(sorted(bad))}")
+    srv = cfg.model.server
+    if srv is not None:
+        if not Path(srv.model_file).is_file():
+            r.errors.append(f"model file {srv.model_file} not found")
+        if not Path(cfg.paths.llama_swap).is_file():
+            r.errors.append(f"llama-swap binary {cfg.paths.llama_swap} not found")
+        binary = Path(cfg.paths.llama_server)
+        if not binary.is_file():
+            r.errors.append(f"llama-server binary {binary} not found")
+        elif check_binary:
+            try:
+                known = llama_server_flags(str(binary))
+            except (OSError, subprocess.SubprocessError) as e:
+                r.warnings.append(f"could not run {binary} --help: {e}")
+            else:
+                if not known:
+                    r.warnings.append(f"{binary} --help listed no flags")
+                for a in srv.args:
+                    if a.startswith("-") and not _looks_numeric(a):
+                        flag = a.split("=", 1)[0]
+                        if flag not in known:
+                            r.errors.append(f"llama-server does not accept {flag} (checked {binary} --help)")
+    if not Path(cfg.paths.policy).is_file():
+        r.errors.append(f"policy file {cfg.paths.policy} not found")
+    if not Path(cfg.paths.system_prompt).is_file():
+        r.warnings.append(f"system prompt {cfg.paths.system_prompt} not found")
+    return r
+
+
+def _looks_numeric(a: str) -> bool:
+    try:
+        float(a)
+    except ValueError:
+        return False
+    return True

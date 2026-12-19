@@ -1,0 +1,238 @@
+{
+  "description": "Kamu test vectors: canonical JSON, action hashes, approval and control signatures. TEST KEYS ONLY. Never register these keys on a real device.",
+  "version": 1,
+  "canonical_json": {
+    "valid": [
+      {
+        "name": "empty object",
+        "input": "{}",
+        "canonical": "{}",
+        "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+      },
+      {
+        "name": "key order",
+        "input": "{\"b\":1,\"a\":2,\"A\":3,\"_\":4}",
+        "canonical": "{\"A\":3,\"_\":4,\"a\":2,\"b\":1}",
+        "sha256": "ec8967c245840cc8553e1ee73ea67e40683bac7fbafa2b853a34cebe10d89312"
+      },
+      {
+        "name": "nested",
+        "input": "{\"tool\":\"mail.set_flag\",\"arguments\":{\"message_id\":\"m1\",\"flag\":\"done\",\"extra\":[1,2,{\"z\":null,\"y\":true}]}}",
+        "canonical": "{\"arguments\":{\"extra\":[1,2,{\"y\":true,\"z\":null}],\"flag\":\"done\",\"message_id\":\"m1\"},\"tool\":\"mail.set_flag\"}",
+        "sha256": "6b22757e04cae3807cf7a9a71f7d08bf1106f1f7f4fb8e47ec35dbde7155382a"
+      },
+      {
+        "name": "whitespace removed",
+        "input": "{ \"a\" : [ 1 , 2 ] ,\n \"b\" : false }",
+        "canonical": "{\"a\":[1,2],\"b\":false}",
+        "sha256": "94ddbefa996ecc80821bedff456f7c32d9bfc7565d846cf6de1fe9ce81f2580b"
+      },
+      {
+        "name": "escapes",
+        "input": "{\"s\":\"quote \\\" backslash \\\\ slash / tab \\t newline \\n cr \\r bs \\b ff \\f nul \\u0000 us \\u001f del \\u007f\"}",
+        "canonical": "{\"s\":\"quote \\\" backslash \\\\ slash / tab \\t newline \\n cr \\r bs \\b ff \\f nul \\u0000 us \\u001f del \"}",
+        "sha256": "7a1beecc54346f8d78031dfb6199439be0687b0997f4c27c24020d15d1a22f97"
+      },
+      {
+        "name": "non-ascii kept raw",
+        "input": "{\"s\":\"caf\\u00e9 \\u65e5\\u672c \\ud83d\\ude00\",\"\\u00e9\":1,\"z\":2}",
+        "canonical": "{\"s\":\"café 日本 😀\",\"z\":2,\"é\":1}",
+        "sha256": "7032fb7f2c9d0baf10403f14a3bb7c486e8ed77b0fa03e91c2f47ccf2017f46b"
+      },
+      {
+        "name": "integers",
+        "input": "{\"neg\":-42,\"zero\":0,\"max\":9007199254740991,\"min\":-9007199254740991}",
+        "canonical": "{\"max\":9007199254740991,\"min\":-9007199254740991,\"neg\":-42,\"zero\":0}",
+        "sha256": "9469cd310334e83149791bb63c074f091a11db56e149aaf2cc6005d3282ffaab"
+      },
+      {
+        "name": "key order by code point",
+        "input": "{\"\\u00e9\":1,\"z\":2,\"Z\":3,\"\\ud83d\\ude00\":4,\"\\uffff\":5}",
+        "canonical": "{\"Z\":3,\"z\":2,\"é\":1,\"￿\":5,\"😀\":4}",
+        "sha256": "51bc4a68eb10f0581fe6a93320b1a286fed5f905555a77c86ba073ec0edb4a0a"
+      },
+      {
+        "name": "unicode unescaped in input",
+        "input": "{\"s\":\"Ωmega ✓\"}",
+        "canonical": "{\"s\":\"Ωmega ✓\"}",
+        "sha256": "85329c2ea1257b62b420918df0ee069fbe3e314f1a13c28768eec9aee040c6de"
+      }
+    ],
+    "invalid": [
+      {
+        "name": "float",
+        "input": "{\"a\":1.5}"
+      },
+      {
+        "name": "exponent",
+        "input": "{\"a\":1e3}"
+      },
+      {
+        "name": "integer too large",
+        "input": "{\"a\":9007199254740992}"
+      },
+      {
+        "name": "duplicate key",
+        "input": "{\"a\":1,\"a\":2}"
+      },
+      {
+        "name": "lone surrogate",
+        "input": "{\"a\":\"\\ud800\"}"
+      }
+    ]
+  },
+  "keys": {
+    "curve": "P-256",
+    "device_id": "vector-phone",
+    "approval_key_private_scalar_hex": "f274e514c73453ad6b9d1a0a003fc67170535d3505c9146296a5bf880fd7d2d3",
+    "approval_key": "BBR/NeaLm4yDaNMXz4tttQBKtJIfTRuZaNhw///90ckO7yG6pvr4TNnMTDl1SsXsw3SSS9q1ZMb1XsI6ATRk23Y=",
+    "device_key_private_scalar_hex": "184e44a6aa9db1d0ce3af69c667616a4a5e7f3b44f408885cd8b51ac77f6852d",
+    "device_key": "BNQgLY96SsWUDcUso1sn9AQMtL3i6+4TWIPUJS+VKL6NFVvQQrdl/Sp/hfY+uDbY+vu5hqzbEU6/F1j1/hOLon8=",
+    "encoding": "public keys: base64 of 65-byte uncompressed X9.63 point; signatures: base64 of 64-byte raw r||s"
+  },
+  "approvals": [
+    {
+      "name": "valid approve",
+      "approval_id": "apr_0123456789abcdef",
+      "action": {
+        "tool": "mail.set_flag",
+        "arguments": {
+          "message_id": "m1",
+          "flag": "done"
+        }
+      },
+      "action_hash": "b7a1649fd9798f5826ffd8d6b80419905acd053feddd502757e1f8118c3e72c8",
+      "decision": "approve",
+      "timestamp": 1767225600,
+      "message": "approve|apr_0123456789abcdef|b7a1649fd9798f5826ffd8d6b80419905acd053feddd502757e1f8118c3e72c8|approve|1767225600",
+      "signature": "4DRJx/vcVle+pVhl7vFlkw466Q5rpyGkAGRHME4ASCshUS2/yREZgckWNO7L+70rb96AOoRKpH3VCDhu9cPKiw==",
+      "valid": true
+    },
+    {
+      "name": "valid deny",
+      "approval_id": "apr_0123456789abcdef",
+      "action": {
+        "tool": "mail.set_flag",
+        "arguments": {
+          "message_id": "m1",
+          "flag": "done"
+        }
+      },
+      "action_hash": "b7a1649fd9798f5826ffd8d6b80419905acd053feddd502757e1f8118c3e72c8",
+      "decision": "deny",
+      "timestamp": 1767225600,
+      "message": "approve|apr_0123456789abcdef|b7a1649fd9798f5826ffd8d6b80419905acd053feddd502757e1f8118c3e72c8|deny|1767225600",
+      "signature": "ybMWEwSezWMBlQH48mfT6z/A3HFxwlO3s49yCJDA6VqGAbsf7S+ajvA6rt1Zqop+Tpm7HvrK/S85GbMxHW3rDw==",
+      "valid": true
+    },
+    {
+      "name": "signed with the device key instead of the approval key",
+      "approval_id": "apr_0123456789abcdef",
+      "action": {
+        "tool": "mail.set_flag",
+        "arguments": {
+          "message_id": "m1",
+          "flag": "done"
+        }
+      },
+      "action_hash": "b7a1649fd9798f5826ffd8d6b80419905acd053feddd502757e1f8118c3e72c8",
+      "decision": "approve",
+      "timestamp": 1767225600,
+      "message": "approve|apr_0123456789abcdef|b7a1649fd9798f5826ffd8d6b80419905acd053feddd502757e1f8118c3e72c8|approve|1767225600",
+      "signature": "Bh6JfEFq8NhtS7AdnBZWQUw/bBt0128jhKwMAhtkszQWq5RHTU2nvuo+TwVOUedmUOie3KYYctzrTxbVkx3xSA==",
+      "valid": false
+    },
+    {
+      "name": "signed by an unregistered key",
+      "approval_id": "apr_0123456789abcdef",
+      "action": {
+        "tool": "mail.set_flag",
+        "arguments": {
+          "message_id": "m1",
+          "flag": "done"
+        }
+      },
+      "action_hash": "b7a1649fd9798f5826ffd8d6b80419905acd053feddd502757e1f8118c3e72c8",
+      "decision": "approve",
+      "timestamp": 1767225600,
+      "message": "approve|apr_0123456789abcdef|b7a1649fd9798f5826ffd8d6b80419905acd053feddd502757e1f8118c3e72c8|approve|1767225600",
+      "signature": "9MBOkeOV9KZgfHyCiJlNsJSyvT59xwFDwMZTVoYAQ1KqZNhRO/jQaoYKs7TfnOWPPlXp7WhTgBn4klXnsaPsMw==",
+      "valid": false
+    },
+    {
+      "name": "action tampered after signing",
+      "approval_id": "apr_0123456789abcdef",
+      "action": {
+        "tool": "mail.set_flag",
+        "arguments": {
+          "message_id": "m2",
+          "flag": "done"
+        }
+      },
+      "action_hash": "cf9bc4c0a71989c961d5bc440201d7e78492149162f0edf630ea7465747ce006",
+      "decision": "approve",
+      "timestamp": 1767225600,
+      "message": "approve|apr_0123456789abcdef|b7a1649fd9798f5826ffd8d6b80419905acd053feddd502757e1f8118c3e72c8|approve|1767225600",
+      "signature": "4DRJx/vcVle+pVhl7vFlkw466Q5rpyGkAGRHME4ASCshUS2/yREZgckWNO7L+70rb96AOoRKpH3VCDhu9cPKiw==",
+      "valid": false,
+      "note": "action_hash of the shown action differs from the hash in the signed message"
+    },
+    {
+      "name": "signature over a different decision",
+      "approval_id": "apr_0123456789abcdef",
+      "action": {
+        "tool": "mail.set_flag",
+        "arguments": {
+          "message_id": "m1",
+          "flag": "done"
+        }
+      },
+      "action_hash": "b7a1649fd9798f5826ffd8d6b80419905acd053feddd502757e1f8118c3e72c8",
+      "decision": "approve",
+      "timestamp": 1767225600,
+      "message": "approve|apr_0123456789abcdef|b7a1649fd9798f5826ffd8d6b80419905acd053feddd502757e1f8118c3e72c8|approve|1767225600",
+      "signature": "ybMWEwSezWMBlQH48mfT6z/A3HFxwlO3s49yCJDA6VqGAbsf7S+ajvA6rt1Zqop+Tpm7HvrK/S85GbMxHW3rDw==",
+      "valid": false,
+      "note": "message says approve, signature is over deny"
+    },
+    {
+      "name": "DER signature encoding (must be raw r||s)",
+      "approval_id": "apr_0123456789abcdef",
+      "action": {
+        "tool": "mail.set_flag",
+        "arguments": {
+          "message_id": "m1",
+          "flag": "done"
+        }
+      },
+      "action_hash": "b7a1649fd9798f5826ffd8d6b80419905acd053feddd502757e1f8118c3e72c8",
+      "decision": "approve",
+      "timestamp": 1767225600,
+      "message": "approve|apr_0123456789abcdef|b7a1649fd9798f5826ffd8d6b80419905acd053feddd502757e1f8118c3e72c8|approve|1767225600",
+      "signature": "MEUCIQDgNEnH+9xWV76lWGXu8WWTDjrpDmunIaQAZEcwTgBIKwIgIVEtv8kRGYHJFjTuy/u9K2/egDqESqR91Qg4bvXDyos=",
+      "valid": false
+    }
+  ],
+  "control": [
+    {
+      "name": "valid restart",
+      "verb": "restart",
+      "target": "kamu.service",
+      "timestamp": 1767225600,
+      "nonce": "n0nce-0123456789abcdef",
+      "message": "control|restart|kamu.service|1767225600|n0nce-0123456789abcdef",
+      "signature": "qCCUciVEYRoP16eNNRRc7zXwanjuynuRjt4IaX1w7ofqUefAyKRTDYYvjQ+t48C6WKEcpYU5luOwe47dWkwSyQ==",
+      "valid": true
+    },
+    {
+      "name": "approval signature replayed as control",
+      "verb": "restart",
+      "target": "kamu.service",
+      "timestamp": 1767225600,
+      "nonce": "n0nce-0123456789abcdef",
+      "message": "control|restart|kamu.service|1767225600|n0nce-0123456789abcdef",
+      "signature": "4DRJx/vcVle+pVhl7vFlkw466Q5rpyGkAGRHME4ASCshUS2/yREZgckWNO7L+70rb96AOoRKpH3VCDhu9cPKiw==",
+      "valid": false
+    }
+  ]
+}
