@@ -5,6 +5,8 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-19
+
 ### Added
 - `kamu.toml` schema with strict validation (ports, users, paths, unit names, model flags).
 - Policy file: tiers (read, draft, act, never), allowlist, toolsets.
