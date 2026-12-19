@@ -201,7 +201,8 @@ class Panel(App[int]):
             lines.append(f"Server: {name}  {state}")
         for k, v in sorted(s.items()):
             if k not in ("type", "model", "tools", "error") and isinstance(v, dict):
-                lines.append(f"{k}:  {v.get('state')}")
+                n = len(v["summary"]) if isinstance(v.get("summary"), list) else None
+                lines.append(f"Status: {k}  {v.get('state')}" + (f" ({n} items)" if n is not None else ""))
         for g in self.services.get("gpu") or []:
             used, total = g.get("vram_used_bytes", 0) / 2**30, g.get("vram_total_bytes", 0) / 2**30
             lines.append(f"VRAM:   {used:.1f} / {total:.1f} GiB ({g.get('card')})")

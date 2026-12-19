@@ -11,9 +11,9 @@ that will follow any instruction they read, including instructions hidden in
 an email. Every limit is enforced in code and by the operating system, never
 by the prompt.
 
-> **Status:** early (0.1 in development). The gateway, permission engine,
-> approvals and CLI work; the privileged helper and the control panel TUI are
-> in progress. See [CHANGELOG.md](CHANGELOG.md).
+> **Status:** 0.1, early. Everything below works and is tested against fake
+> model and MCP servers; the first real deployment is in progress. See
+> [CHANGELOG.md](CHANGELOG.md).
 
 ## What it does
 
@@ -86,6 +86,17 @@ The fake model obeys `/tool <name> <json>` lines and, like a gullible real
 model, follows instructions it finds in tool output, so you can watch the
 gateway refuse them. To try a real endpoint: `kamu-dev --model-url
 http://127.0.0.1:8000/v1 --backend openai`.
+
+## Commands
+
+| Command | Who runs it | What it does |
+| --- | --- | --- |
+| `kamu-gateway` | systemd, as the gateway user | the service itself |
+| `kamu-chat` | members of the CLI group | chat in the terminal; shows drafts, never approves |
+| `kamu-ctl` | members of the CLI group | control panel (no arguments) or `status`, `stop`, `resume`, `model load/unload`, `audit`, `config check/diff/render` |
+| `kamu-ctl` (helper parts) | members of the admin group | `services`, `restart`, `journal`, `users`, `firewall reload`, `config apply`, `policy apply` |
+| `kamu-helper` | systemd, as root, socket activated | the fixed verbs above; see [docs/security.md](docs/security.md#the-helper) |
+| `kamu-dev` | anyone | fake model and MCP server plus a gateway in a temp folder |
 
 ## Configuration
 
