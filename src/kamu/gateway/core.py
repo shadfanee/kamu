@@ -582,6 +582,8 @@ class Gateway:
                 raise
         finally:
             self.tool_tasks.discard(task)
+        if not result.ok and self.state.stopped:
+            result = ToolResult(False, "cancelled: tools were stopped", error_code="stopped")
         self.registry.mark(spec.server, result.ok or result.error_code == "tool_error", result.error_code)
         self.audit.record(
             "tool_call",

@@ -280,6 +280,8 @@ class ModelServer(_Model):
         for e in v:
             if not _ENV_RE.fullmatch(e):
                 raise ValueError(f"model.server.env: {e!r} must look like NAME=value with safe characters")
+            if e.split("=", 1)[0] in ("LD_PRELOAD", "LD_AUDIT", "PATH", "HOME"):
+                raise ValueError(f"model.server.env: {e.split('=', 1)[0]} may not be set here")
         return v
 
     @model_validator(mode="after")

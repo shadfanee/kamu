@@ -81,6 +81,10 @@ class McpProvider:
         except BaseException as e:
             if isinstance(e, (KeyboardInterrupt, SystemExit)):
                 raise
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                # anyio may wrap our cancellation in an exception group (Python 3.12).
+                raise asyncio.CancelledError from e
             log.warning("mcp %s: call to %s failed: %s", self.name, tool, type(e).__name__)
             return ToolResult(False, "the tool's server could not be reached or failed", error_code="unavailable")
         parts = []
