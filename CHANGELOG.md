@@ -5,6 +5,19 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-19
+
+### Security
+- Refuse llama-server flags that make it run tools, MCP servers, an MCP proxy or RPC by itself
+  (`--tools`, `--agent`, `--mcp-servers-*`, `--ui-mcp-proxy`, `--allow-unauthenticated-tools`,
+  `--rpc`, `--props`, `--slot-save-path`), and every `LLAMA_ARG_*` and `LD_*` variable in
+  `model.server.env`.
+- New `model.server.hardening_args` (default `--no-agent --no-ui-mcp-proxy`), appended to the
+  llama-server command line.
+
+### Added
+- `kamu-ctl config check --host` also runs `llama-swap -validate` on the generated config.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added

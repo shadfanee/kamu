@@ -62,6 +62,14 @@ Limits live in code and in the operating system, never in the prompt.
 * **Draft text is model output.** Read it before you send it anywhere.
 * **The firewall guards local users only.** Rules match connections from this
   machine. They don't replace binding services to loopback.
+* **The model server has tools of its own.** Recent llama-server builds can run
+  built-in tools (including shell commands and file writes), MCP servers and
+  an MCP proxy themselves. Any of them would let the model act outside Kamu's
+  permission engine. kamu refuses those flags and every `LLAMA_ARG_*`
+  variable in `kamu.toml`, passes explicit off switches
+  (`model.server.hardening_args`), and the model unit has no network beyond
+  loopback, no home directories and a read-only system. Check new llama.cpp
+  releases for new switches of this kind before upgrading.
 * **Prompt delimiters are not a defence.** They help a well-behaved model.
   Kamu assumes they fail.
 

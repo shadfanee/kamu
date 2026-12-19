@@ -252,18 +252,46 @@ MANAGED_FLAGS: frozenset[str] = frozenset(
     {"-m", "--model", "-hf", "-hfr", "--hf-repo", "-hff", "--hf-file", "--port", "--host", "-mu", "--model-url"}
 )
 
+# Flags that make llama-server run tools, reach MCP servers or other hosts by
+# itself: the model could then act outside kamu's permission engine. Refused.
+FORBIDDEN_FLAGS: frozenset[str] = frozenset(
+    {
+        "--tools",
+        "--tools-runtime",
+        "-ag",
+        "--agent",
+        "--ui-agent",
+        "--mcp-servers-config",
+        "--mcp-servers-json",
+        "--ui-mcp-proxy",
+        "--webui-mcp-proxy",
+        "--ui-mcp-proxy-allow-private-urls",
+        "--allow-unauthenticated-tools",
+        "--rpc",
+        "--props",
+        "--slot-save-path",
+    }
+)
+# The same switches, and every other flag, can be set with LLAMA_ARG_* variables.
+# Flags belong in args, where kamu checks them.
+FORBIDDEN_ENV_PREFIXES: tuple[str, ...] = ("LLAMA_ARG_", "LD_")
+FORBIDDEN_ENV: frozenset[str] = frozenset({"PATH", "HOME"})
+
 
 class ModelServer(_Model):
     """Present when kamu should render llama-swap config and the model unit."""
 
     model_file: SafePath
     args: tuple[str, ...] = ()
+    # Appended after args: explicit "off" switches for llama-server's own tools,
+    # in case a default ever changes. Set to [] for builds that lack these flags.
+    hardening_args: tuple[str, ...] = ("--no-agent", "--no-ui-mcp-proxy")
     env: tuple[str, ...] = ()
     ttl: Annotated[int, Field(ge=0)] = 600
     health_check_timeout: Annotated[int, Field(ge=15, le=3600)] = 300
     log_level: Literal["debug", "info", "warn", "error"] = "info"
 
-    @field_validator("args")
+    @field_validator("args", "hardening_args")
     @classmethod
     def _args(cls, v: tuple[str, ...]) -> tuple[str, ...]:
         for a in v:
@@ -280,19 +308,31 @@ class ModelServer(_Model):
         for e in v:
             if not _ENV_RE.fullmatch(e):
                 raise ValueError(f"model.server.env: {e!r} must look like NAME=value with safe characters")
-            if e.split("=", 1)[0] in ("LD_PRELOAD", "LD_AUDIT", "PATH", "HOME"):
-                raise ValueError(f"model.server.env: {e.split('=', 1)[0]} may not be set here")
+            name = e.split("=", 1)[0]
+            if name in FORBIDDEN_ENV or name.startswith(FORBIDDEN_ENV_PREFIXES):
+                raise ValueError(
+                    f"model.server.env: {name} may not be set here (llama-server flags go in model.server.args)"
+                )
         return v
 
     @model_validator(mode="after")
     def _managed(self) -> ModelServer:
-        for a in self.args:
+        for a in (*self.args, *self.hardening_args):
             flag = a.split("=", 1)[0]
             if flag in MANAGED_FLAGS:
                 raise ValueError(
                     f"model.server.args must not contain {flag}: kamu sets the model path, host and port itself"
                 )
+            if flag in FORBIDDEN_FLAGS:
+                raise ValueError(
+                    f"model.server.args must not contain {flag}: it lets llama-server run tools or reach other "
+                    "hosts by itself, outside kamu's permission engine"
+                )
         return self
+
+    @property
+    def all_args(self) -> tuple[str, ...]:
+        return (*self.args, *self.hardening_args)
 
 
 class ModelCfg(_Model):

@@ -121,7 +121,7 @@ def _context(cfg: KamuConfig) -> dict[str, object]:
         "n": n,
         "srv": srv,
         "server_host": server_host,
-        "arg_lines": arg_lines(srv.args) if srv else [],
+        "arg_lines": arg_lines(srv.all_args) if srv else [],
         "credentials": credentials,
         "state_dir_rel": _rel_var_lib(p.state_dir),
         "model_state_dir_rel": _rel_var_lib(p.model_state_dir),

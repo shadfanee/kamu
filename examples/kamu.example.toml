@@ -142,7 +142,14 @@ args = [
   "--reasoning-format", "deepseek",
   "--temp", "0.7",
 ]
-# Environment for llama-server, NAME=value. Optional.
+# Appended after args: explicit "off" switches for llama-server's own agent
+# tools and MCP proxy (default shown). kamu refuses flags that make
+# llama-server run tools or reach other hosts by itself (--tools, --agent,
+# --mcp-servers-*, --ui-mcp-proxy, --rpc, ...). Use [] for older builds that
+# lack these switches.
+hardening_args = ["--no-agent", "--no-ui-mcp-proxy"]
+# Environment for llama-server, NAME=value. Optional. LLAMA_ARG_* and LD_*
+# variables are refused: flags go in args, where kamu checks them.
 # env = ["HIP_VISIBLE_DEVICES=0"]
 # Unload the model after this many idle seconds; 0 = never (default 600).
 ttl = 600

@@ -260,7 +260,7 @@ class Gateway:
                 "backend": self.cfg.model.backend,
                 "state": self.current_model_state(),
                 "ttl": srv.ttl if srv else None,
-                "flags": list(srv.args) if srv else [],
+                "flags": list(srv.all_args) if srv else [],
                 "context_window": self.cfg.model.context_window,
                 "last_tokens_per_second": round(tps, 1) if isinstance(tps, float) else None,
                 "gpu": probe.get("gpu", []),

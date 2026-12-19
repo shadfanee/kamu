@@ -193,16 +193,49 @@ def check_host(cfg: KamuConfig, *, check_binary: bool = True) -> HostReport:
             else:
                 if not known:
                     r.warnings.append(f"{binary} --help listed no flags")
-                for a in srv.args:
+                for a in srv.all_args:
                     if a.startswith("-") and not _looks_numeric(a):
                         flag = a.split("=", 1)[0]
                         if flag not in known:
                             r.errors.append(f"llama-server does not accept {flag} (checked {binary} --help)")
+        if check_binary:  # never run model-server binaries from the root helper
+            _check_llama_swap(cfg, r)
     if not Path(cfg.paths.policy).is_file():
         r.errors.append(f"policy file {cfg.paths.policy} not found")
     if not Path(cfg.paths.system_prompt).is_file():
         r.warnings.append(f"system prompt {cfg.paths.system_prompt} not found")
     return r
+
+
+def _check_llama_swap(cfg: KamuConfig, r: HostReport) -> None:
+    """Let llama-swap itself validate the config kamu would generate."""
+    import tempfile
+
+    from kamu.render.renderer import render_bundle
+
+    binary = Path(cfg.paths.llama_swap)
+    if not binary.is_file():
+        return  # already reported
+    rendered = next((f for f in render_bundle(cfg) if f.kind == "llama-swap"), None)
+    if rendered is None:
+        return
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", prefix="kamu-check-") as tmp:
+        tmp.write(rendered.content)
+        tmp.flush()
+        try:
+            p = subprocess.run(
+                [str(binary), "-validate", "-config", tmp.name],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            r.warnings.append(f"could not run {binary} -validate: {e}")
+            return
+    if p.returncode != 0:
+        detail = (p.stderr or p.stdout).strip().splitlines()[-1:] or ["no output"]
+        r.errors.append(f"llama-swap rejects the generated config: {detail[0][:300]}")
 
 
 def _looks_numeric(a: str) -> bool:

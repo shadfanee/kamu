@@ -5,11 +5,18 @@ import stat
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from kamu.config.load import ConfigError, check_host, load_config, parse_config
 from kamu.config.schema import KamuConfig
 
 from .conftest import EXAMPLES
+
+
+def _example_data() -> dict:  # type: ignore[type-arg]
+    import tomllib
+
+    return tomllib.loads((EXAMPLES / "kamu.example.toml").read_text())
 
 
 def test_example_config_is_valid() -> None:
@@ -181,6 +188,7 @@ system_prompt = "{tmp_path}/none.md"
 [model.server]
 model_file = "{model}"
 args = ["-ngl", "99", "-fa", "on", "--temp", "0.7", "--no-such-flag", "--reasoning-budget", "-1"]
+hardening_args = []
 """
     report = check_host(parse_config(toml))
     errs = "\n".join(report.errors)
@@ -199,3 +207,47 @@ def test_config_error_render() -> None:
 
 def test_model_validate_direct() -> None:
     KamuConfig.model_validate({})
+
+
+@pytest.mark.parametrize(
+    "arg",
+    [
+        "--tools",
+        "--tools=all",
+        "--agent",
+        "-ag",
+        "--mcp-servers-json",
+        "--ui-mcp-proxy",
+        "--allow-unauthenticated-tools",
+        "--rpc",
+        "--props",
+    ],
+)
+def test_llama_server_tool_flags_refused(arg: str) -> None:
+    data = _example_data()
+    data["model"]["server"]["args"] = [*data["model"]["server"]["args"], arg, "x"] if "=" not in arg else [arg]
+    with pytest.raises(ValidationError, match="outside kamu's permission engine"):
+        KamuConfig.model_validate(data)
+
+
+@pytest.mark.parametrize("env", ["LLAMA_ARG_TOOLS=all", "LLAMA_ARG_AGENT=1", "LD_PRELOAD=/x.so", "PATH=/tmp"])
+def test_model_env_refused(env: str) -> None:
+    data = _example_data()
+    data["model"]["server"]["env"] = [env]
+    with pytest.raises(ValidationError, match="may not be set here"):
+        KamuConfig.model_validate(data)
+
+
+def test_hardening_args_rendered_and_overridable() -> None:
+    from kamu.render.renderer import render_bundle
+
+    data = _example_data()
+    cfg = KamuConfig.model_validate(data)
+    swap = next(f for f in render_bundle(cfg) if f.kind == "llama-swap").content
+    assert "--no-agent" in swap and "--no-ui-mcp-proxy" in swap
+    data["model"]["server"]["hardening_args"] = []
+    swap = next(f for f in render_bundle(KamuConfig.model_validate(data)) if f.kind == "llama-swap").content
+    assert "--no-agent" not in swap
+    data["model"]["server"]["hardening_args"] = ["--agent"]
+    with pytest.raises(ValidationError):
+        KamuConfig.model_validate(data)
