@@ -1,0 +1,275 @@
+"""Terminal rendering for kamu-chat: Markdown, the banner, cards.
+
+Everything here turns text into ANSI strings. Text from the model or from tool
+output is untrusted: callers pass it through ``clean()`` first, Markdown links
+are never turned into terminal hyperlinks, and nothing is read as Rich markup.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+from typing import Any, ClassVar
+
+from rich.box import ROUNDED
+from rich.console import Console, ConsoleOptions, RenderableType, RenderResult
+from rich.markdown import Heading, ListItem, Markdown
+from rich.padding import Padding
+from rich.panel import Panel
+from rich.segment import Segment
+from rich.table import Table
+from rich.text import Text
+from rich.theme import Theme
+
+from kamu.cli.client import clean
+
+ACCENT = "#5fd7af"  # Kamu teal
+ACCENT_DIM = "#3a8f75"
+WARN = "#e5c07b"
+ERR = "#e06c75"
+OK = "#98c379"
+MUTED = "grey50"
+
+THEME = Theme(
+    {
+        "markdown.h1": f"bold {ACCENT}",
+        "markdown.h2": "bold",
+        "markdown.h3": "bold",
+        "markdown.h4": "bold italic",
+        "markdown.h5": "italic",
+        "markdown.h6": "italic dim",
+        "markdown.code": f"{ACCENT}",
+        "markdown.block_quote": "italic grey70",
+        "markdown.hr": MUTED,
+        "markdown.link": f"underline {ACCENT}",
+        "markdown.link_url": f"underline {ACCENT_DIM}",
+        "markdown.item.bullet": ACCENT,
+        "markdown.item.number": ACCENT,
+        "accent": ACCENT,
+        "muted": MUTED,
+        "warn": WARN,
+        "err": ERR,
+        "ok": OK,
+    }
+)
+
+# "KAMU" in two rows of half blocks.
+LOGO = ("█▄▀ ▄▀█ █▀▄▀█ █ █", "█ █ █▀█ █ ▀ █ █▄█")
+
+
+class _Heading(Heading):
+    LEVEL_ALIGN: ClassVar[dict[str, Any]] = {f"h{i}": "left" for i in range(1, 7)}
+
+
+class _ListItem(ListItem):
+    def render_number(self, console: Console, options: ConsoleOptions, number: int, last_number: int) -> RenderResult:
+        """``1.`` rather than ``1``, as written."""
+        width = len(str(last_number)) + 3
+        lines = console.render_lines(self.elements, options.update(width=options.max_width - width), style=self.style)
+        style = console.get_style("markdown.item.number", default="none")
+        numeral = Segment(f"{number}.".rjust(width - 1) + " ", style)
+        padding = Segment(" " * width, style)
+        for i, line in enumerate(lines):
+            yield numeral if i == 0 else padding
+            yield from line
+            yield Segment("\n")
+
+
+class KamuMarkdown(Markdown):
+    elements: ClassVar[dict[str, Any]] = {**Markdown.elements, "heading_open": _Heading, "list_item_open": _ListItem}
+
+
+def console(width: int, color: bool = True) -> Console:
+    return Console(
+        file=io.StringIO(),
+        width=max(20, width),
+        force_terminal=color,
+        no_color=not color,
+        color_system="truecolor" if color else None,
+        theme=THEME,
+        legacy_windows=False,
+        emoji=False,
+        highlight=False,
+        soft_wrap=False,
+    )
+
+
+def to_ansi(renderable: RenderableType, width: int, color: bool = True) -> str:
+    c = console(width, color)
+    c.print(renderable)
+    out = c.file.getvalue()  # type: ignore[attr-defined]
+    return str(out).rstrip("\n")
+
+
+def markdown(text: str, width: int, color: bool = True) -> str:
+    """Render untrusted Markdown. Links stay as text; no hyperlinks, no markup."""
+    md = KamuMarkdown(clean(text), code_theme="ansi_dark", hyperlinks=False, inline_code_theme="ansi_dark")
+    out = to_ansi(md, width, color)
+    # Rich pads every line to the full width: drop that, so text doesn't wrap
+    # oddly when the terminal is made narrower, and drop leading blank lines.
+    lines = [_TRAILING.sub(r"\2", line) for line in out.split("\n")]
+    while lines and not _SGR.sub("", lines[0]).strip():
+        lines.pop(0)
+    return "\n".join(lines)
+
+
+_SGR = re.compile(r"\x1b\[[0-9;]*m")
+_TRAILING = re.compile(r"( +)((?:\x1b\[[0-9;]*m)*)$")
+
+
+def gutter(ansi: str, first: str, rest: str = "  ") -> str:
+    """Prefix the first line with ``first`` and the others with ``rest``."""
+    lines = ansi.split("\n")
+    return "\n".join((first if i == 0 else rest) + line for i, line in enumerate(lines))
+
+
+_FENCE = re.compile(r"^\s{0,3}(```|~~~)")
+
+
+def split_blocks(buf: str) -> tuple[list[str], str]:
+    """Split streamed Markdown into finished blocks and the unfinished rest.
+
+    A block ends at a blank line outside a code fence, so each block renders
+    the same whether it arrives whole or token by token.
+    """
+    blocks: list[str] = []
+    lines = buf.split("\n")
+    # The last element is an unfinished line (possibly empty).
+    current: list[str] = []
+    in_fence = False
+    for line in lines[:-1]:
+        if _FENCE.match(line):
+            in_fence = not in_fence
+        if not in_fence and line.strip() == "" and current:
+            if any(x.strip() for x in current):
+                blocks.append("\n".join(current))
+            current = []
+            continue
+        current.append(line)
+    rest = "\n".join([*current, lines[-1]])
+    return blocks, rest.lstrip("\n") if not blocks else rest
+
+
+def banner(info: dict[str, Any], width: int, color: bool = True) -> str:
+    """The welcome box: the KAMU logo and version, then the session facts."""
+    head = Table.grid(padding=(0, 3))
+    head.add_column(no_wrap=True)
+    head.add_column(no_wrap=True)
+    title = Text("kamu ", style=f"bold {ACCENT}")
+    title.append(f"v{info.get('version', '?')}", style=MUTED)
+    head.add_row(
+        Text("\n".join(LOGO), style=f"bold {ACCENT}"),
+        Text.assemble(title, "\n", Text("your assistant, on this machine", style=MUTED)),
+    )
+    facts = Table.grid(padding=(0, 2))
+    facts.add_column(style=MUTED, no_wrap=True)
+    facts.add_column(overflow="fold")
+    model = clean(str(info.get("model_id") or "unknown"))
+    limit = info.get("context_limit")
+    if isinstance(limit, int):
+        model += f" · {human_tokens(limit)} context"
+    facts.add_row("model", model)
+    facts.add_row("approve", "here or on your phone" if info.get("local_approvals") else "on your phone")
+    if info.get("socket"):
+        facts.add_row("socket", Text(clean(str(info["socket"])), style=MUTED))
+    body = Table.grid()
+    body.add_row(head)
+    body.add_row("")
+    body.add_row(facts)
+    body.add_row("")
+    body.add_row(Text("/help for commands · ? for shortcuts · esc to interrupt", style=MUTED))
+    sock = len(str(info.get("socket") or ""))
+    w = min(width, max(64, sock + 15))
+    return to_ansi(Panel(body, box=ROUNDED, border_style=ACCENT_DIM, padding=(0, 1), width=w), width, color)
+
+
+def human_tokens(n: int) -> str:
+    if n >= 1024 and n % 1024 == 0:
+        return f"{n // 1024}k"  # window sizes: 32768 is "32k"
+    if n >= 1000:
+        v = n / 1000
+        return f"{v:.0f}k" if v >= 10 or v == int(v) else f"{v:.1f}k"
+    return str(n)
+
+
+def user_echo(text: str, width: int, color: bool = True) -> str:
+    """The user's message as it stays in the scrollback."""
+    t = Text("> ", style=MUTED)
+    t.append(clean(text))
+    return to_ansi(Padding(t, (0, 1), style="on grey15", expand=True), width, color)
+
+
+def args_preview(args: str | None, limit: int = 120) -> str:
+    if not args:
+        return ""
+    a = clean(args).replace("\n", " ")
+    return a if len(a) <= limit else a[: limit - 1] + "…"
+
+
+def tool_line(tool: str, args: str | None, width: int, color: bool = True) -> str:
+    t = Text("● ", style=OK)
+    t.append(clean(tool), style="bold")
+    t.append("(" + args_preview(args, max(20, width - len(tool) - 6)) + ")", style=MUTED)
+    return to_ansi(t, width, color)
+
+
+def result_line(text: str, style: str, width: int, color: bool = True) -> str:
+    t = Text("  ⎿  ", style=MUTED)
+    t.append(clean(text), style=style)
+    return to_ansi(t, width, color)
+
+
+def note(text: str, style: str, width: int, color: bool = True) -> str:
+    return to_ansi(Text(clean(text), style=style), width, color)
+
+
+def draft_card(msg: dict[str, Any], width: int, color: bool = True) -> str:
+    args = (msg.get("action") or {}).get("arguments") or {}
+    body = Table.grid(padding=(0, 1))
+    body.add_column(style=MUTED, no_wrap=True)
+    body.add_column()
+    for key, label in (("to", "To"), ("subject", "Subject")):
+        if args.get(key):
+            body.add_row(label, Text(clean(str(args[key]))))
+    content: list[RenderableType] = [body] if body.row_count else []
+    content.append(Text(clean(str(args.get("body", "")))))
+    if msg.get("tainted"):
+        content.append(Text("⚠ This may have been influenced by untrusted content (e.g. an email).", style=WARN))
+    grid = Table.grid()
+    for c in content:
+        grid.add_row(c)
+    title = Text("Draft · not sent", style=f"bold {ACCENT}")
+    w = min(width, 90)
+    return to_ansi(
+        Panel(grid, title=title, title_align="left", box=ROUNDED, border_style=ACCENT_DIM, width=w), width, color
+    )
+
+
+def action_json(msg: dict[str, Any], max_lines: int = 16) -> str:
+    args = (msg.get("action") or {}).get("arguments")
+    try:
+        text = json.dumps(args, indent=2, ensure_ascii=False)
+    except (TypeError, ValueError):
+        text = str(args)
+    lines = clean(text).split("\n")
+    if len(lines) > max_lines:
+        lines = [*lines[: max_lines - 1], f"… {len(lines) - max_lines + 1} more lines"]
+    return "\n".join(lines)
+
+
+def approval_card(msg: dict[str, Any], width: int, local: bool, color: bool = True) -> str:
+    """The scrollback record of an Act request."""
+    tool = clean(str((msg.get("action") or {}).get("tool", "?")))
+    grid = Table.grid()
+    head = Text("Kamu wants to run ", style="bold")
+    head.append(tool, style=f"bold {ACCENT}")
+    grid.add_row(head)
+    grid.add_row(Text(action_json(msg), style=MUTED))
+    if msg.get("tainted"):
+        grid.add_row(Text("⚠ This conversation has read untrusted content (e.g. an email).", style=WARN))
+    where = "Waiting for your decision below or on your phone." if local else "Approve or deny it on your phone."
+    grid.add_row(Text(where, style=MUTED))
+    w = min(width, 90)
+    title = Text("Approval needed", style=f"bold {WARN}")
+    return to_ansi(Panel(grid, title=title, title_align="left", box=ROUNDED, border_style=WARN, width=w), width, color)

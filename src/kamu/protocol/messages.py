@@ -79,6 +79,16 @@ class AuditRequest(_In):
     limit: Annotated[int, Field(ge=1, le=1000)] = 50
 
 
+class LocalApproval(_In):
+    """An Act decision from someone at the machine (CLI socket only, and only if
+    ``gateway.cli.approvals`` is on). ``action_hash`` binds it to the exact action shown."""
+
+    type: Literal["local_approval"]
+    approval_id: Id
+    decision: Literal["approve", "deny"]
+    action_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
 class Cancel(_In):
     """Cancel the in-flight reply for a message (e.g. Ctrl-C in kamu-chat)."""
 
@@ -96,6 +106,7 @@ Inbound = Annotated[
     | SystemRequest
     | Resume
     | AuditRequest
+    | LocalApproval
     | Cancel,
     Field(discriminator="type"),
 ]
@@ -113,7 +124,7 @@ APP_TYPES = frozenset(
         "cancel",
     }
 )
-CLI_ONLY_TYPES = frozenset({"resume", "audit_request"})
+CLI_ONLY_TYPES = frozenset({"resume", "audit_request", "local_approval"})
 
 
 # ---- kamu -> client ---------------------------------------------------------
@@ -173,10 +184,47 @@ class Reasoning(_Out):
     text: str
 
 
+class ContextUsage(_Out):
+    """Estimated tokens of stored context the next request will carry, against
+    ``context.max_tokens``. Past the limit the oldest exchanges are left out."""
+
+    used: int
+    limit: int
+
+
 class MessageDone(_Out):
     type: Literal["message_done"] = "message_done"
     message_id: str
     conversation_id: str
+    context: ContextUsage | None = None
+
+
+class Session(_Out):
+    """Sent once to each CLI-socket client when it connects."""
+
+    type: Literal["session"] = "session"
+    version: str
+    model_id: str
+    context_limit: int
+    context_window: int
+    local_approvals: bool
+
+
+class ToolEvent(_Out):
+    """Tool activity for one request, sent to the client that made it.
+
+    ``phase``: ``run`` (about to run), ``done`` (finished; see ``ok``),
+    ``refused``, ``draft`` (shown as a draft card) or ``approval`` (waiting
+    for a decision). ``args`` is a short JSON preview written by the model.
+    """
+
+    type: Literal["tool"] = "tool"
+    message_id: str
+    tool: str
+    phase: Literal["run", "done", "refused", "draft", "approval"]
+    ok: bool | None = None
+    args: str | None = None
+    detail: str | None = None
 
 
 class ApprovalRequest(_Out):
@@ -211,7 +259,9 @@ class Audit(_Out):
     head: str | None = None
 
 
-Outbound = Status | System | Token | Reasoning | MessageDone | ApprovalRequest | Notify | Error | Audit
+Outbound = (
+    Status | System | Session | Token | Reasoning | ToolEvent | MessageDone | ApprovalRequest | Notify | Error | Audit
+)
 
 
 def encode(msg: BaseModel) -> bytes:

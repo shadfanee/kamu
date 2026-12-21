@@ -106,3 +106,25 @@ def verify_decision(
     if not verify(device.approval_key, msg, d.signature):
         raise ApprovalRejected(Rejection.BAD_SIGNATURE)
     return d.decision
+
+
+def verify_local_decision(
+    pending: PendingApproval | None, approval_id: str, decision: str, a_hash: str, now: int
+) -> str:
+    """The same checks as verify_decision, minus device and signature: for a
+    decision made at the machine itself (the CLI socket), when that is enabled."""
+    if pending is None or pending.approval_id != approval_id:
+        raise ApprovalRejected(Rejection.UNKNOWN_APPROVAL)
+    if pending.tier != "act":
+        raise ApprovalRejected(Rejection.NOT_DECIDABLE)
+    if pending.decided:
+        raise ApprovalRejected(Rejection.ALREADY_DECIDED)
+    if now > pending.expires_at:
+        raise ApprovalRejected(Rejection.EXPIRED)
+    if decision not in DECISIONS:
+        raise ApprovalRejected(Rejection.BAD_DECISION)
+    if not isinstance(a_hash, str) or not HASH_RE.fullmatch(a_hash):
+        raise ApprovalRejected(Rejection.MALFORMED)
+    if a_hash != pending.action_hash:
+        raise ApprovalRejected(Rejection.HASH_MISMATCH)
+    return decision

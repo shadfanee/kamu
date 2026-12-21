@@ -21,7 +21,7 @@ from pydantic import BaseModel, ValidationError
 
 from kamu import __version__
 from kamu.approvals.registry import DeviceRegistry
-from kamu.approvals.verify import ApprovalRejected, PendingApproval, verify_decision
+from kamu.approvals.verify import ApprovalRejected, PendingApproval, verify_decision, verify_local_decision
 from kamu.approvals.verify import Decision as SignedDecision
 from kamu.backends.base import Finished, ModelBackend, ModelError, ModelState, Reasoning, Text, ToolCall, Unsupported
 from kamu.config.policy import Policy, Tier
@@ -144,6 +144,16 @@ class Gateway:
     def connected(self, conn: Conn) -> None:
         self.conns.add(conn)
         conn.send(self.status())
+        if conn.kind == "cli":
+            conn.send(
+                m.Session(
+                    version=__version__,
+                    model_id=self.cfg.model.id,
+                    context_limit=self.cfg.context_max_tokens,
+                    context_window=self.cfg.model.context_window,
+                    local_approvals=self.cfg.gateway.cli.approvals,
+                )
+            )
         # A client that (re)connects sees Act requests still waiting for a decision.
         now = int(time.time())
         for a in self.state.pending_approvals():
@@ -187,6 +197,8 @@ class Gateway:
                 self._start_request(conn, msg)
             case m.ApprovalDecision():
                 await self._approval_decision(conn, msg)
+            case m.LocalApproval():
+                await self._local_approval(conn, msg)
             case m.Stop():
                 await self.stop_tools(conn, msg.device_id)
             case m.Resume():
@@ -434,7 +446,14 @@ class Gateway:
         )
         try:
             async with asyncio.timeout(self.cfg.gateway.request_timeout):
-                await self._reply(conn, msg)
+                used = await self._reply(conn, msg)
+            final = [
+                m.MessageDone(
+                    message_id=msg.message_id,
+                    conversation_id=msg.conversation_id,
+                    context=m.ContextUsage(used=used, limit=self.cfg.context_max_tokens),
+                )
+            ]
         except TimeoutError:
             outcome = "timeout"
             final.insert(0, m.Token(message_id=msg.message_id, text="\n\n[Kamu stopped: the request took too long.]"))
@@ -472,7 +491,8 @@ class Gateway:
         g = self.cfg.gateway
         return (g.cli_toolset or g.toolset) if conn.kind == "cli" else g.toolset
 
-    async def _reply(self, conn: Conn, msg: m.UserMessage) -> None:
+    async def _reply(self, conn: Conn, msg: m.UserMessage) -> int:
+        """Answer one message. Returns the estimated context the next request carries."""
         conv, mid = msg.conversation_id, msg.message_id
         g = self.cfg.gateway
         if self.backend.supports_lifecycle:
@@ -485,7 +505,8 @@ class Gateway:
         offered_names = {s.qualified for s in offered}
         tools_json = [s.openai() for s in offered]
         system = {"role": "system", "content": self.system_prompt}
-        fixed_cost = estimate_tokens(len(self.system_prompt) + len(json.dumps(tools_json)) + len(msg.text))
+        base_cost = estimate_tokens(len(self.system_prompt) + len(json.dumps(tools_json)))
+        fixed_cost = base_cost + estimate_tokens(len(msg.text))
         budget = max(0, self.cfg.context_max_tokens - fixed_cost)
         history = self.state.context(conv, budget, self.cfg.context.max_turns, self.cfg.context.max_age_days)
         exchange: list[dict[str, Any]] = [{"role": "user", "content": msg.text}]
@@ -526,6 +547,8 @@ class Gateway:
                 self._send(conn, m.Token(message_id=mid, text=note))
                 exchange[-1]["content"] = (exchange[-1].get("content") or "") + note
         self.state.append_exchange(conv, exchange)
+        carried = history + exchange
+        return base_cost + estimate_tokens(sum(len(json.dumps(x, ensure_ascii=False)) for x in carried))
 
     async def _generate(
         self, conn: Conn, mid: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
@@ -565,6 +588,11 @@ class Gateway:
             tainted=tainted,
         )
         tool_label = q if q else f"invalid:{_sha(call.name)[:12]}"
+        preview = (json.dumps(d.arguments, ensure_ascii=False) if d.arguments is not None else call.arguments)[:300]
+
+        def event(phase: Literal["run", "done", "refused", "draft", "approval"], **kw: Any) -> None:
+            self._send(conn, m.ToolEvent(message_id=mid, tool=q or "(unknown tool)", phase=phase, args=preview, **kw))
+
         self.audit.record(
             "tool_decision",
             conversation_id=conv,
@@ -577,12 +605,17 @@ class Gateway:
             tainted=tainted,
         )
         if d.verdict is Verdict.REFUSE or spec is None or d.arguments is None:
+            event("refused", detail=d.reason[:200])
             return wrap_error(q, f"refused: {d.reason}")
         if d.verdict is Verdict.DRAFT:
+            event("draft")
             return self._draft(conn, msg, spec, d.arguments, tainted)
         if d.verdict is Verdict.NEEDS_APPROVAL:
+            event("approval")
             return self._request_approval(conn, msg, spec, d.arguments, tainted)
+        event("run")
         result = await self._call(spec, d.arguments, conv, mid, d.tier)
+        event("done", ok=result.ok, detail=None if result.ok else (result.error_code or "error"))
         return self._wrap(spec, result, conv)
 
     async def _call(
@@ -738,7 +771,7 @@ class Gateway:
         )
         return wrap_result(
             spec.qualified,
-            f"This action needs the user's approval on their phone (request {approval_id}). It has NOT run. "
+            f"This action needs the user's approval (request {approval_id}). It has NOT run. "
             "Tell the user it is waiting for their approval.",
             untrusted=False,
             limit=1000,
@@ -763,41 +796,72 @@ class Gateway:
                 pending, signed, self.devices, int(self.clock()), self.cfg.gateway.approval_clock_skew
             )
         except ApprovalRejected as e:
-            self._reject(conn, msg, e.reason.value)
+            self._reject(conn, msg.approval_id, msg.device_id, e.reason.value)
             return
         assert stored is not None
+        await self._decided(conn, stored, decision, msg.device_id)
+
+    async def _local_approval(self, conn: Conn, msg: m.LocalApproval) -> None:
+        device_id = f"cli-uid-{conn.peer_uid}"
+        if not self.cfg.gateway.cli.approvals:
+            self.audit.record(
+                "forbidden",
+                socket=conn.kind,
+                peer_uid=conn.peer_uid,
+                detail="local_approval (gateway.cli.approvals is off)",
+            )
+            conn.send(m.Error(code=m.ErrorCode.FORBIDDEN, detail="approving from the terminal is turned off"))
+            return
+        stored = self.state.get_approval(msg.approval_id)
+        pending = (
+            PendingApproval(
+                stored.approval_id, stored.action, stored.tier, stored.expires_at, decided=stored.state != "pending"
+            )
+            if stored
+            else None
+        )
+        try:
+            decision = verify_local_decision(pending, msg.approval_id, msg.decision, msg.action_hash, int(self.clock()))
+        except ApprovalRejected as e:
+            self._reject(conn, msg.approval_id, device_id, e.reason.value)
+            return
+        assert stored is not None
+        await self._decided(conn, stored, decision, device_id)
+
+    async def _decided(self, conn: Conn, stored: StoredApproval, decision: str, device_id: str) -> None:
         if not self.state.claim_approval(
-            msg.approval_id, "approved" if decision == "approve" else "denied", msg.device_id
+            stored.approval_id, "approved" if decision == "approve" else "denied", device_id
         ):
-            self._reject(conn, msg, "already_decided")
+            self._reject(conn, stored.approval_id, device_id, "already_decided")
             return
         self.audit.record(
             "approval_decision",
-            approval_id=msg.approval_id,
-            device_id=msg.device_id,
+            approval_id=stored.approval_id,
+            device_id=device_id,
             decision=decision,
             tool=str(stored.action.get("tool")),
             socket=conn.kind,
+            peer_uid=conn.peer_uid,
         )
         if decision == "deny":
             self._note(
                 stored, f"[Kamu: the user denied the request to run {stored.action.get('tool')}. It did not run.]"
             )
-            self.broadcast(m.Notify(kind="action_denied", ref_id=msg.approval_id))
+            self.broadcast(m.Notify(kind="action_denied", ref_id=stored.approval_id))
             return
         await self._run_approved(conn, stored)
 
-    def _reject(self, conn: Conn, msg: m.ApprovalDecision, reason: str) -> None:
+    def _reject(self, conn: Conn, approval_id: str, device_id: str, reason: str) -> None:
         self.audit.record(
             "approval_rejected",
-            approval_id=msg.approval_id,
-            device_id=msg.device_id,
+            approval_id=approval_id,
+            device_id=device_id,
             reason=reason,
             socket=conn.kind,
             peer_uid=conn.peer_uid,
         )
         conn.send(m.Error(code=m.ErrorCode.APPROVAL_REJECTED, detail=reason))
-        self.broadcast(m.Notify(kind="approval_rejected", ref_id=msg.approval_id), main_only=True)
+        self.broadcast(m.Notify(kind="approval_rejected", ref_id=approval_id), main_only=True)
 
     async def _run_approved(self, conn: Conn, stored: StoredApproval) -> None:
         q = str(stored.action.get("tool"))

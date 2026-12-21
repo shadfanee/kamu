@@ -24,9 +24,13 @@ async def test_streams_reply_with_waking_phase(tmp_path: Path) -> None:
         ready_at = next(i for i, e in enumerate(ev) if e.get("model") == "ready")
         assert ready_at < first_token
         assert text_of(ev) == "You said: hello world"
-        assert ev[-1] == {"type": "message_done", "message_id": "m1", "conversation_id": "c1"}
+        done = ev[-1]
+        ctx = done.pop("context")
+        assert done == {"type": "message_done", "message_id": "m1", "conversation_id": "c1"}
+        assert 0 < ctx["used"] < ctx["limit"] == h.gw.cfg.context_max_tokens
         # Warm: no waking.
         ev = await ask(c, "again", message="m2")
+        assert ev[-1]["context"]["used"] > ctx["used"]  # the first exchange is carried too
         assert "waking" not in [e.get("model") for e in ev if e["type"] == "status"]
 
 
@@ -419,3 +423,104 @@ def test_policy_fixture_is_valid() -> None:
     from kamu.config.policy import Policy
 
     Policy.model_validate(POLICY)
+
+
+# ---- terminal (CLI socket) approvals, session info, tool events --------------------
+
+
+def _local(req: dict, decision: str = "approve", h_override: str | None = None) -> dict:  # type: ignore[type-arg]
+    return {
+        "type": "local_approval",
+        "approval_id": req["approval_id"],
+        "decision": decision,
+        "action_hash": h_override or action_hash(req["action"]),
+    }
+
+
+async def _until(c: KamuClient, pred, timeout: float = 5) -> dict:  # type: ignore[no-untyped-def,type-arg]
+    async with asyncio.timeout(timeout):
+        while True:
+            msg = await c.recv()
+            assert msg is not None
+            if pred(msg):
+                return msg
+
+
+async def test_cli_gets_session_info(tmp_path: Path) -> None:
+    async with harness(tmp_path) as h:
+        c = await h.connect("cli")
+        s = await _until(c, lambda e: e["type"] == "session")
+        assert s["model_id"] == "fake-model" and s["local_approvals"] is False
+        assert s["context_limit"] == h.gw.cfg.context_max_tokens
+        main = await h.connect("main")
+        await main.send({"type": "status_request"})
+        nxt = await main.recv()
+        assert nxt is not None and nxt["type"] != "session"
+
+
+async def test_local_approval_off_by_default(tmp_path: Path) -> None:
+    async with harness(tmp_path) as h:
+        c = await h.connect("cli")
+        req = await _act_request(h, c)
+        await c.send(_local(req))
+        err = await _until(c, lambda e: e["type"] == "error")
+        assert err["code"] == "forbidden"
+        assert h.mcp.flags == []
+        assert h.gw.state.get_approval(req["approval_id"]).state == "pending"  # type: ignore[union-attr]
+
+
+async def test_local_approval_never_on_main_socket(tmp_path: Path) -> None:
+    async with harness(tmp_path, cli={"enabled": True, "approvals": True}) as h:
+        c = await h.connect("main")
+        req = await _act_request(h, c)
+        await c.send(_local(req))
+        err = await _until(c, lambda e: e["type"] == "error")
+        assert err["code"] == "forbidden"
+        assert h.mcp.flags == []
+
+
+async def test_local_approval_runs_exact_action(tmp_path: Path) -> None:
+    async with harness(tmp_path, cli={"enabled": True, "approvals": True}) as h:
+        c = await h.connect("cli")
+        req = await _act_request(h, c)
+        # A hash for anything but the stored action is refused.
+        await c.send(_local(req, h_override="0" * 64))
+        err = await _until(c, lambda e: e["type"] == "error")
+        assert err["detail"] == "hash_mismatch" and h.mcp.flags == []
+        await c.send(_local(req))
+        done = await _until(c, lambda e: e["type"] == "notify" and e["ref_id"] == req["approval_id"])
+        assert done["kind"] == "action_done"
+        assert h.mcp.flags == [{"message_id": "m1", "flag": "done"}]
+        # Single use.
+        await c.send(_local(req))
+        err = await _until(c, lambda e: e["type"] == "error")
+        assert err["detail"] == "already_decided"
+        assert h.mcp.flags == [{"message_id": "m1", "flag": "done"}]
+        events = [e["event"] for e in h.gw.audit.query(None, 100)]
+        assert "approval_decision" in events
+
+
+async def test_local_deny(tmp_path: Path) -> None:
+    async with harness(tmp_path, cli={"enabled": True, "approvals": True}) as h:
+        c = await h.connect("cli")
+        req = await _act_request(h, c)
+        await c.send(_local(req, "deny"))
+        done = await _until(c, lambda e: e["type"] == "notify" and e["ref_id"] == req["approval_id"])
+        assert done["kind"] == "action_denied" and h.mcp.flags == []
+
+
+async def test_tool_events(tmp_path: Path) -> None:
+    async with harness(tmp_path) as h:
+        c = await h.connect("cli")
+        ev = await ask(c, "/tool mail__recent_messages {}")
+        tools = [e for e in ev if e["type"] == "tool"]
+        assert [(t["tool"], t["phase"]) for t in tools[:2]] == [
+            ("mail.recent_messages", "run"),
+            ("mail.recent_messages", "done"),
+        ]
+        assert tools[1]["ok"] is True
+        ev = await ask(c, "/tool mail__send_message {}", message="m2")
+        assert [t["phase"] for t in ev if t["type"] == "tool"] == ["refused"]
+        ev = await ask(c, '/tool mail__set_flag {"message_id": "m1", "flag": "x"}', message="m3")
+        t = next(e for e in ev if e["type"] == "tool")
+        assert t["phase"] == "approval" and '"flag": "x"' in t["args"]

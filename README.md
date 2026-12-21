@@ -73,10 +73,11 @@ uv run kamu-dev
 
 ```sh
 uv run kamu-chat --socket /tmp/kamu-dev-XXXX/cli.sock
-you › any important email?
-you › /tool mail__recent_messages {}            # one demo email tries a prompt injection
-you › /tool kamu__draft_reply {"to": "a@example.com", "body": "Hi!"}
-you › /stop
+> any important email?
+> /tool mail__recent_messages {}            # one demo email tries a prompt injection
+> /tool kamu__draft_reply {"to": "a@example.com", "body": "Hi!"}
+> /tool mail__set_flag {"message_id": "m1", "flag": "done"}   # an Act call: approve it in the menu
+> /stop
 
 uv run kamu-ctl --socket /tmp/kamu-dev-XXXX/cli.sock audit
 uv run kamu-ctl --socket /tmp/kamu-dev-XXXX/cli.sock resume
@@ -92,7 +93,7 @@ http://127.0.0.1:8000/v1 --backend openai`.
 | Command | Who runs it | What it does |
 | --- | --- | --- |
 | `kamu-gateway` | systemd, as the gateway user | the service itself |
-| `kamu-chat` | members of the CLI group | chat in the terminal; shows drafts, never approves |
+| `kamu-chat` | members of the CLI group | chat in the terminal: Markdown replies, tool activity, drafts, context left; approves only if `gateway.cli.approvals` is on |
 | `kamu-ctl` | members of the CLI group | control panel (no arguments) or `status`, `stop`, `resume`, `model load/unload`, `audit`, `config check/diff/render` |
 | `kamu-ctl` (helper parts) | members of the admin group | `services`, `restart`, `journal`, `users`, `firewall reload`, `config apply`, `policy apply` |
 | `kamu-helper` | systemd, as root, socket activated | the fixed verbs above; see [docs/security.md](docs/security.md#the-helper) |

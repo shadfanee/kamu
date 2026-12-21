@@ -102,6 +102,9 @@ toolset = "default"
 # Only this socket accepts "resume". Default: disabled.
 enabled = true
 path = "/run/kamu/cli.sock"
+# Let members of users.cli_group approve or deny Act calls from kamu-chat,
+# without the phone. Default: false (only a signed decision from a phone counts).
+# approvals = false
 
 [context]
 # Conversation turns older than this are deleted (default 7).

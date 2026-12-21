@@ -20,8 +20,12 @@ Limits live in code and in the operating system, never in the prompt.
 2. **Signed approvals.** Act-tier calls run only with an ECDSA signature from
    a registered device's approval key over the hash of the exact stored
    action, checked by the gateway itself against a root-owned registry.
-   A compromised app API can relay decisions but can't forge them. There is
-   no terminal approval path.
+   A compromised app API can relay decisions but can't forge them. The one
+   exception is opt-in: with `gateway.cli.approvals` on, a member of
+   `users.cli_group` can approve from `kamu-chat` on the machine itself. The
+   decision is bound to the hash of the exact stored action and recorded in
+   the audit log with the user's uid. It is off by default; turn it on only
+   if everyone in the CLI group may approve.
 3. **Stop.** One message disables every tool; only the machine's CLI socket
    can resume.
 4. **Separate system users.** The model server, the gateway, and the companion
@@ -90,8 +94,9 @@ request. `restart` and `journal` only accept Kamu's own units (and
 compares against the diff the operator reviewed, writes atomically, restarts
 what changed, and restores the old files if a unit doesn't come back. Its
 unit has only `CAP_NET_ADMIN` and `CAP_DAC_READ_SEARCH`, no network, and can
-write only to the config and unit folders. The terminal can't approve actions:
-there is no approval verb on either socket.
+write only to the config and unit folders. The helper can't approve actions:
+it has no approval verb. (Terminal approvals, when enabled, go through the
+gateway's CLI socket, not the helper.)
 
 ## Reporting a problem
 

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from kamu.cli import ctl
-from kamu.cli.chat import Chat
+from kamu.cli.chat import Chat, PlainUI
 from kamu.cli.client import clean
 
 from .conftest import EXAMPLES
@@ -96,7 +96,7 @@ async def test_chat_prints_drafts_and_never_offers_approval(tmp_path: Path, caps
         from kamu.cli.client import KamuClient
 
         client = await KamuClient.connect(str(h.rt.cli_socket))
-        chat = Chat(client, color=False)
+        chat = Chat(client, PlainUI(color=False))
         reader = asyncio.create_task(chat.reader())
         await chat.send_message(
             '/tool kamu__draft_reply {"to": "a@example.com", "subject": "s", "body": "line1\\nline2"}'
@@ -112,6 +112,6 @@ async def test_chat_prints_drafts_and_never_offers_approval(tmp_path: Path, caps
         await client.close()
         out = capsys.readouterr().out
         assert "DRAFT (not sent)" in out and "│ line2" in out
-        assert "can't be approved from the terminal" in out
+        assert "approval needed" in out and "Decide it in interactive kamu-chat or on your phone" in out
         assert "model:" in out
         assert h.gw.state.stopped

@@ -42,7 +42,7 @@ because function names can't contain dots.
 | --- | --- |
 | `read` | Runs on its own. Logged. |
 | `draft` | Built-in tools that only return text. The text goes to the user as a read-only card (`approval_request` with `tier: "draft"`). Nothing leaves the machine. |
-| `act` | Never runs from the model's request alone. The gateway stores the exact call and sends an `approval_request`; it runs only after a signed approval from a registered device's approval key, within `gateway.approval_ttl` (default 5 minutes). |
+| `act` | Never runs from the model's request alone. The gateway stores the exact call and sends an `approval_request`; it runs only after a signed approval from a registered device's approval key (or, if `gateway.cli.approvals` is on, a decision in `kamu-chat` on the machine), within `gateway.approval_ttl` (default 5 minutes). |
 | `never` | Not offered to the model and refused if called. Can't be unlocked at runtime. |
 
 ## Allowlist, not denylist

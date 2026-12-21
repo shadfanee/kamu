@@ -1,8 +1,12 @@
-"""kamu-chat: a streaming terminal chat with the gateway.
+"""kamu-chat: chat with the gateway from the terminal.
 
-Commands: /status, /stop, /new, /quit (and /help). Drafts are printed clearly
-labelled. Approval requests are shown, but they can't be approved here: only a
-paired device can approve.
+In a terminal it runs an inline app (kamu.cli.tui): replies rendered as
+Markdown, an input box with command suggestions, and approval menus. With a
+message on the command line, or when stdin/stdout is not a terminal, it prints
+plain text instead.
+
+Act approvals can be decided here only when the gateway allows it
+(``gateway.cli.approvals``); otherwise they are shown and left to the phone.
 """
 
 from __future__ import annotations
@@ -14,129 +18,160 @@ import signal
 import sys
 import threading
 import uuid
-from typing import Any
+from typing import Any, Protocol
 
+from kamu.cli import render
 from kamu.cli.client import KamuClient, clean, default_socket
+from kamu.protocol.canonical import action_hash
 
-DIM = "\033[2m"
-BOLD = "\033[1m"
-YEL = "\033[33m"
-RED = "\033[31m"
-CYAN = "\033[36m"
-RST = "\033[0m"
+COMMANDS: tuple[tuple[str, str], ...] = (
+    ("/help", "show commands and shortcuts"),
+    ("/status", "model and tool status"),
+    ("/approvals", "decide actions waiting for approval"),
+    ("/stop", "stop all tools now"),
+    ("/new", "start a new conversation"),
+    ("/clear", "clear the screen and start a new conversation"),
+    ("/quit", "leave"),
+)
+
+NOTIFY_TEXT = {
+    "action_done": ("ok", "✓ The approved action ran"),
+    "action_failed": ("err", "✗ The approved action failed"),
+    "action_denied": ("muted", "✗ Denied: the action did not run"),
+    "action_expired": ("muted", "The approval request expired: the action did not run"),
+}
 
 
-def _c(code: str, text: str, color: bool) -> str:
-    return f"{code}{text}{RST}" if color else text
+class UI(Protocol):
+    """What the chat core needs from a front end."""
+
+    def session(self, info: dict[str, Any]) -> None: ...
+    def status(self, status: dict[str, Any]) -> None: ...
+    def waking(self) -> None: ...
+    def token(self, text: str) -> None: ...
+    def reasoning(self, text: str) -> None: ...
+    def tool(self, ev: dict[str, Any]) -> None: ...
+    def reply_done(self, context: dict[str, Any] | None) -> None: ...
+    def reply_failed(self, text: str) -> None: ...
+    def draft(self, msg: dict[str, Any]) -> None: ...
+    def approval(self, msg: dict[str, Any]) -> None: ...
+    def approval_closed(self, approval_id: str) -> None: ...
+    def notice(self, text: str, style: str = "muted") -> None: ...
+    def lines(self, rows: list[tuple[str, str]]) -> None: ...
+    def user(self, text: str) -> None: ...
+    def new_conversation(self, clear: bool) -> None: ...
 
 
 class Chat:
-    def __init__(self, client: KamuClient, color: bool) -> None:
+    """Protocol state for one terminal session, independent of how it is drawn."""
+
+    def __init__(self, client: KamuClient, ui: UI) -> None:
         self.client = client
-        self.color = color
+        self.ui = ui
         self.conversation = "cli-" + uuid.uuid4().hex[:12]
-        self.mine: set[str] = set()
+        self.mine: dict[str, dict[str, Any]] = {}  # this conversation's pending Act requests
         self.pending: str | None = None
         self.done = asyncio.Event()
         self.done.set()
         self.waking_shown = False
         self.got_text = False
         self.last_status: dict[str, Any] = {}
-        self._bg: asyncio.Future[None] | None = None
+        self.session_info: dict[str, Any] = {}
+        self.closed = False
+        self._bg: set[asyncio.Task[None]] = set()
 
-    def out(self, text: str) -> None:
-        sys.stdout.write(text)
-        sys.stdout.flush()
+    @property
+    def local_approvals(self) -> bool:
+        return bool(self.session_info.get("local_approvals"))
 
     async def reader(self) -> None:
         while True:
             msg = await self.client.recv()
             if msg is None:
-                self.out(_c(RED, "\n[gateway closed the connection]\n", self.color))
-                self.done.set()
+                self.closed = True
+                self.ui.notice("The gateway closed the connection.", "err")
+                if self.pending:
+                    self.ui.reply_failed("connection closed")
+                self.finish()
                 return
             self.handle(msg)
 
     def handle(self, msg: dict[str, Any]) -> None:
         t = msg.get("type")
         mid = msg.get("message_id")
-        if t == "status":
+        if t == "session":
+            self.session_info = msg
+            self.ui.session(msg)
+        elif t == "status":
             self.last_status = msg
+            self.ui.status(msg)
             if self.pending and msg.get("model") == "waking" and not self.waking_shown and not self.got_text:
                 self.waking_shown = True
-                self.out(_c(DIM, "waking the model…\n", self.color))
+                self.ui.waking()
         elif t == "token" and mid == self.pending:
             self.got_text = True
-            self.out(clean(str(msg.get("text", ""))).replace("\r", ""))
+            self.ui.token(clean(str(msg.get("text", ""))).replace("\r", ""))
         elif t == "reasoning" and mid == self.pending:
-            self.out(_c(DIM, clean(str(msg.get("text", ""))), self.color))
+            self.ui.reasoning(clean(str(msg.get("text", ""))))
+        elif t == "tool" and mid == self.pending:
+            self.ui.tool(msg)
         elif t == "message_done" and mid == self.pending:
-            self.out("\n")
+            ctx = msg.get("context")
+            self.ui.reply_done(ctx if isinstance(ctx, dict) else None)
             self.finish()
         elif t == "error":
-            code = msg.get("code")
+            code = clean(str(msg.get("code")))
             detail = f" ({clean(str(msg['detail']))})" if msg.get("detail") else ""
-            self.out(_c(RED, f"\n[error: {code}{detail}]\n", self.color))
-            if mid == self.pending or mid is None:
+            if mid is not None and mid == self.pending:
+                self.ui.reply_failed("interrupted" if code == "cancelled" else f"error: {code}{detail}")
                 self.finish()
+            else:
+                self.ui.notice(f"error: {code}{detail}", "err")
         elif t == "approval_request":
-            # Act requests are broadcast to every client; show only this conversation's.
-            if msg.get("conversation_id") == self.conversation:
-                self.mine.add(str(msg.get("approval_id")))
-                self.show_approval(msg)
-        elif t == "notify" and (msg.get("ref_id") in self.mine or msg.get("kind") in ("stopped", "resumed")):
-            self.out(
-                _c(
-                    DIM,
-                    f"\n[{clean(str(msg.get('kind')))}{' ' + clean(str(msg['ref_id'])) if msg.get('ref_id') else ''}]\n",
-                    self.color,
+            if msg.get("conversation_id") != self.conversation:
+                return  # Act requests are broadcast to every client; show only this conversation's.
+            if msg.get("tier") == "draft":
+                self.ui.draft(msg)
+            else:
+                self.mine[str(msg.get("approval_id"))] = msg
+                self.ui.approval(msg)
+        elif t == "notify":
+            kind = str(msg.get("kind"))
+            ref = msg.get("ref_id")
+            if kind in ("stopped", "resumed"):
+                self.ui.notice(
+                    "Tools stopped. Resume with `kamu-ctl resume`." if kind == "stopped" else "Tools resumed.",
+                    "warn" if kind == "stopped" else "ok",
                 )
-            )
-
-    def show_approval(self, msg: dict[str, Any]) -> None:
-        action = msg.get("action") or {}
-        args = action.get("arguments") or {}
-        taint = (
-            "\n  ! This may have been influenced by untrusted content (e.g. an email)." if msg.get("tainted") else ""
-        )
-        if msg.get("tier") == "draft":
-            lines = [
-                _c(BOLD + CYAN, "\n┌─ DRAFT (not sent) " + "─" * 40, self.color),
-                f"│ To:      {clean(str(args.get('to', '')))}",
-                f"│ Subject: {clean(str(args.get('subject', '')))}",
-                "│",
-            ]
-            lines += ["│ " + clean(line) for line in str(args.get("body", "")).splitlines()]
-            lines.append(_c(BOLD + CYAN, "└" + "─" * 59, self.color) + taint)
-            self.out("\n".join(lines) + "\n")
-        else:
-            self.out(
-                _c(
-                    YEL,
-                    f"\n[approval needed on your phone: {clean(str(msg.get('summary')))} "
-                    f"({clean(str(msg.get('approval_id')))}). It can't be approved from the terminal.]{taint}\n",
-                    self.color,
-                )
-            )
+            elif isinstance(ref, str) and ref in self.mine:
+                req = self.mine.pop(ref)
+                self.ui.approval_closed(ref)
+                style, text = NOTIFY_TEXT.get(kind, ("muted", clean(kind)))
+                tool = clean(str((req.get("action") or {}).get("tool", "")))
+                self.ui.notice(f"{text}: {tool}" if tool else text, style)
 
     def finish(self) -> None:
         self.pending = None
         self.done.set()
 
-    def print_status(self) -> None:
+    def status_rows(self) -> list[tuple[str, str]]:
         s = self.last_status
         tools = s.get("tools") or {}
-        self.out(f"model: {s.get('model')}   tools: {'STOPPED' if tools.get('stopped') else 'on'}\n")
+        rows = [
+            ("", f"model: {clean(str(s.get('model')))}   tools: {'STOPPED' if tools.get('stopped') else 'on'}"),
+        ]
         for name, h in sorted((tools.get("servers") or {}).items()):
-            self.out(f"  server {clean(name)}: {clean(str(h))}\n")
+            rows.append(("", f"  server {clean(name)}: {clean(str(h))}"))
         for w in tools.get("warnings") or []:
-            self.out(_c(YEL, f"  warning: {clean(str(w))}\n", self.color))
+            rows.append(("warn", f"  warning: {clean(str(w))}"))
+        return rows
 
-    async def send_message(self, text: str) -> None:
+    async def send_message(self, text: str, wait: bool = True) -> None:
         self.pending = "m-" + uuid.uuid4().hex[:12]
         self.done.clear()
         self.waking_shown = False
         self.got_text = False
+        self.ui.user(text)
         await self.client.send(
             {
                 "type": "user_message",
@@ -146,85 +181,179 @@ class Chat:
                 "text": text,
             }
         )
-        await self.done.wait()
+        if wait:
+            await self.done.wait()
 
-    async def repl(self) -> None:
-        loop = asyncio.get_running_loop()
-        lines: asyncio.Queue[str | None] = asyncio.Queue()
-        want_input = threading.Event()
-        quit_ev = asyncio.Event()
+    async def cancel(self) -> None:
+        if self.pending is not None:
+            await self.client.send({"type": "cancel", "message_id": self.pending})
 
-        def read_lines() -> None:
-            prompt = "you › " if sys.stdin.isatty() else ""
-            while True:
-                want_input.wait()
-                want_input.clear()
-                try:
-                    line = input(prompt)
-                except (EOFError, KeyboardInterrupt):
-                    loop.call_soon_threadsafe(lines.put_nowait, None)
-                    return
-                loop.call_soon_threadsafe(lines.put_nowait, line)
-
-        def on_sigint() -> None:
-            if self.pending is not None:
-                self._bg = asyncio.ensure_future(self.client.send({"type": "cancel", "message_id": self.pending}))
-                self.out(_c(DIM, "\n[cancelling…]\n", self.color))
-            else:
-                self.out("\n")
-                quit_ev.set()
-
-        with contextlib.suppress(NotImplementedError, RuntimeError):
-            loop.add_signal_handler(signal.SIGINT, on_sigint)
-        threading.Thread(target=read_lines, daemon=True).start()
-        reader = asyncio.create_task(self.reader())
-        self.out(_c(DIM, "Kamu. /status /stop /new /quit. Ctrl-C cancels a reply.\n", self.color))
+    async def decide(self, approval_id: str, decision: str) -> None:
+        req = self.mine.get(approval_id)
+        if req is None:
+            return
         try:
-            while not reader.done() and not quit_ev.is_set():
-                want_input.set()
-                get = asyncio.create_task(lines.get())
-                stop = asyncio.create_task(quit_ev.wait())
-                await asyncio.wait({get, stop, reader}, return_when=asyncio.FIRST_COMPLETED)
-                stop.cancel()
-                if not get.done():
-                    get.cancel()
-                    break
-                line = get.result()
-                if line is None:
-                    break
-                if not await self.command(line.strip()):
-                    break
-        finally:
-            reader.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await reader
+            h = action_hash(req.get("action") or {})
+        except ValueError:
+            self.ui.notice("This action can't be approved here: decide it on your phone.", "err")
+            return
+        await self.client.send(
+            {"type": "local_approval", "approval_id": approval_id, "decision": decision, "action_hash": h}
+        )
+        self.ui.notice("Approved: running it…" if decision == "approve" else "Denying…", "muted")
 
-    async def command(self, line: str) -> bool:
+    async def command(self, line: str, wait: bool = True) -> bool:
         """Handle one input line. False means quit."""
         if not line:
             return True
         if line in ("/quit", "/exit"):
             return False
         if line == "/help":
-            self.out(
-                "/status  show model and tool status\n/stop    stop all tools now\n/new     start a new conversation\n/quit    leave\n"
-            )
+            self.ui.lines([("", f"{c:<11} {d}") for c, d in COMMANDS])
         elif line == "/status":
             await self.client.send({"type": "status_request"})
             await asyncio.sleep(0.2)
-            self.print_status()
+            self.ui.lines(self.status_rows())
         elif line == "/stop":
             await self.client.send({"type": "stop", "device_id": "cli"})
-            self.out(_c(YEL, "Stop sent: all tools are disabled until `kamu-ctl resume`.\n", self.color))
-        elif line == "/new":
+            self.ui.notice("Stop sent: all tools are disabled until `kamu-ctl resume`.", "warn")
+        elif line == "/approvals":
+            if not self.mine:
+                self.ui.notice("Nothing is waiting for approval in this conversation.")
+            for req in list(self.mine.values()):
+                self.ui.approval(req)
+        elif line in ("/new", "/clear"):
             self.conversation = "cli-" + uuid.uuid4().hex[:12]
-            self.out(_c(DIM, "(new conversation)\n", self.color))
-        elif line.startswith("/"):
-            self.out("Unknown command. /help lists them. (Resume tools with `kamu-ctl resume`.)\n")
+            self.mine.clear()
+            self.ui.new_conversation(clear=line == "/clear")
+        elif line.startswith("/") and " " not in line and not line.startswith("/tool"):
+            self.ui.notice("Unknown command. /help lists them. (Resume tools with `kamu-ctl resume`.)")
         else:
-            self.out(_c(BOLD, "kamu › ", self.color))
-            await self.send_message(line)
+            await self.send_message(line, wait=wait)
         return True
+
+
+class PlainUI:
+    """Line output for pipes, one-shot messages and tests."""
+
+    def __init__(self, color: bool) -> None:
+        self.color = color
+
+    def out(self, text: str) -> None:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+    def _c(self, style: str, text: str) -> str:
+        codes = {"err": "\033[31m", "warn": "\033[33m", "ok": "\033[32m", "muted": "\033[2m", "bold": "\033[1m"}
+        return f"{codes[style]}{text}\033[0m" if self.color and style in codes else text
+
+    def session(self, info: dict[str, Any]) -> None:
+        pass
+
+    def status(self, status: dict[str, Any]) -> None:
+        pass
+
+    def waking(self) -> None:
+        self.out(self._c("muted", "waking the model…\n"))
+
+    def user(self, text: str) -> None:
+        self.out(self._c("bold", "kamu › "))
+
+    def token(self, text: str) -> None:
+        self.out(text)
+
+    def reasoning(self, text: str) -> None:
+        self.out(self._c("muted", text))
+
+    def tool(self, ev: dict[str, Any]) -> None:
+        phase = ev.get("phase")
+        if phase in ("run", "refused", "approval"):
+            extra = f": {clean(str(ev['detail']))}" if ev.get("detail") else ""
+            label = {"run": "", "refused": " refused", "approval": " needs approval"}[str(phase)]
+            self.out(self._c("muted", f"\n[{clean(str(ev.get('tool')))}{label}{extra}]\n"))
+
+    def reply_done(self, context: dict[str, Any] | None) -> None:
+        self.out("\n")
+
+    def reply_failed(self, text: str) -> None:
+        self.out(self._c("err", f"\n[{text}]\n"))
+
+    def draft(self, msg: dict[str, Any]) -> None:
+        args = (msg.get("action") or {}).get("arguments") or {}
+        lines = [
+            self._c("bold", "\n┌─ DRAFT (not sent) " + "─" * 40),
+            f"│ To:      {clean(str(args.get('to', '')))}",
+            f"│ Subject: {clean(str(args.get('subject', '')))}",
+            "│",
+        ]
+        lines += ["│ " + clean(line) for line in str(args.get("body", "")).splitlines()]
+        lines.append(self._c("bold", "└" + "─" * 59))
+        if msg.get("tainted"):
+            lines.append("  ! This may have been influenced by untrusted content (e.g. an email).")
+        self.out("\n".join(lines) + "\n")
+
+    def approval(self, msg: dict[str, Any]) -> None:
+        taint = (
+            "\n  ! This may have been influenced by untrusted content (e.g. an email)." if msg.get("tainted") else ""
+        )
+        self.out(
+            self._c(
+                "warn",
+                f"\n[approval needed: {clean(str(msg.get('summary')))} ({clean(str(msg.get('approval_id')))}). "
+                f"Decide it in interactive kamu-chat or on your phone.]{taint}\n",
+            )
+        )
+
+    def approval_closed(self, approval_id: str) -> None:
+        pass
+
+    def notice(self, text: str, style: str = "muted") -> None:
+        self.out(self._c(style, text) + "\n")
+
+    def lines(self, rows: list[tuple[str, str]]) -> None:
+        for style, text in rows:
+            self.out(self._c(style, text) + "\n")
+
+    def new_conversation(self, clear: bool) -> None:
+        self.out(self._c("muted", "(new conversation)\n"))
+
+
+async def plain_repl(chat: Chat) -> None:
+    """Line-by-line chat for when stdin or stdout is not a terminal."""
+    loop = asyncio.get_running_loop()
+    lines: asyncio.Queue[str | None] = asyncio.Queue()
+
+    def read_lines() -> None:
+        for line in sys.stdin:
+            loop.call_soon_threadsafe(lines.put_nowait, line.rstrip("\n"))
+        loop.call_soon_threadsafe(lines.put_nowait, None)
+
+    def on_sigint() -> None:
+        if chat.pending is not None:
+            task = asyncio.ensure_future(chat.cancel())
+            chat._bg.add(task)
+            task.add_done_callback(chat._bg.discard)
+        else:
+            lines.put_nowait(None)
+
+    with contextlib.suppress(NotImplementedError, RuntimeError):
+        loop.add_signal_handler(signal.SIGINT, on_sigint)
+    threading.Thread(target=read_lines, daemon=True).start()
+    reader = asyncio.create_task(chat.reader())
+    try:
+        while not reader.done():
+            get = asyncio.create_task(lines.get())
+            await asyncio.wait({get, reader}, return_when=asyncio.FIRST_COMPLETED)
+            if not get.done():
+                get.cancel()
+                break
+            line = get.result()
+            if line is None or not await chat.command(line.strip()):
+                break
+    finally:
+        reader.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await reader
 
 
 async def amain(a: argparse.Namespace) -> int:
@@ -237,16 +366,69 @@ async def amain(a: argparse.Namespace) -> int:
     except PermissionError:
         print(f"kamu-chat: permission denied on {path}. Are you in the CLI group?", file=sys.stderr)
         return 1
-    chat = Chat(client, color=sys.stdout.isatty() and not a.no_color)
-    if a.message:
-        reader = asyncio.create_task(chat.reader())
-        chat.out(_c(BOLD, "kamu › ", chat.color))
-        await chat.send_message(" ".join(a.message))
-        reader.cancel()
-    else:
-        await chat.repl()
-    await client.close()
+    interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.plain
+    try:
+        if a.message:
+            await one_shot(client, " ".join(a.message), color=sys.stdout.isatty() and not a.no_color)
+        elif interactive:
+            from kamu.cli.tui import run_tui
+
+            await run_tui(client, path, color=not a.no_color)
+        else:
+            await plain_repl(Chat(client, PlainUI(color=False)))
+    finally:
+        await client.close()
     return 0
+
+
+async def one_shot(client: KamuClient, text: str, color: bool) -> None:
+    """Send one message; print the reply (as Markdown in a terminal)."""
+    if not color:
+        chat = Chat(client, PlainUI(color=False))
+        reader = asyncio.create_task(chat.reader())
+        await chat.send_message(text)
+        reader.cancel()
+        return
+
+    class Buffered(PlainUI):
+        def __init__(self) -> None:
+            super().__init__(color=True)
+            self.buf: list[str] = []
+
+        def user(self, text: str) -> None:
+            pass
+
+        def token(self, text: str) -> None:
+            self.buf.append(text)
+
+        def tool(self, ev: dict[str, Any]) -> None:
+            self.flush()
+            if ev.get("phase") != "done":
+                self.out(render.tool_line(str(ev.get("tool")), ev.get("args"), _width()) + "\n")
+
+        def flush(self) -> None:
+            if "".join(self.buf).strip():
+                self.out(render.gutter(render.markdown("".join(self.buf), _width() - 2), "● ") + "\n")
+            self.buf = []
+
+        def reply_done(self, context: dict[str, Any] | None) -> None:
+            self.flush()
+
+        def draft(self, msg: dict[str, Any]) -> None:
+            self.flush()
+            self.out(render.draft_card(msg, _width()) + "\n")
+
+    ui = Buffered()
+    chat = Chat(client, ui)
+    reader = asyncio.create_task(chat.reader())
+    await chat.send_message(text)
+    reader.cancel()
+
+
+def _width() -> int:
+    import shutil
+
+    return shutil.get_terminal_size((100, 24)).columns
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -254,9 +436,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--socket", help="CLI socket path (default: from kamu.toml, or $KAMU_SOCKET)")
     ap.add_argument("--config", help="path to kamu.toml")
     ap.add_argument("--no-color", action="store_true")
+    ap.add_argument("--plain", action="store_true", help="line-by-line chat without the interactive app")
     ap.add_argument("message", nargs="*", help="send one message and exit")
     a = ap.parse_args(argv)
-    with contextlib.suppress(ImportError):
-        import readline  # noqa: F401 - line editing for input()
     with contextlib.suppress(KeyboardInterrupt):
         sys.exit(asyncio.run(amain(a)))

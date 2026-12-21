@@ -118,7 +118,31 @@ Turns tools back on after `stop`. Followed by `status` and
 Answered with `audit`. `since` (Unix seconds) is optional; `limit` is 1-1000,
 default 50.
 
+### `local_approval` (CLI socket only, off by default)
+
+```json
+{"type": "local_approval", "approval_id": "apr_01HZX3T5Q9", "decision": "approve", "action_hash": "6b22757e…"}
+```
+
+An Act decision made at the machine, by a member of `users.cli_group`. It is
+accepted only when `gateway.cli.approvals` is on; otherwise, and always on the
+main socket, it gets `error {code: "forbidden"}`. The gateway runs the same
+checks as for a signed decision (the approval exists, is Act, pending and not
+expired, and `action_hash` matches the stored action), except the device and
+signature, and records `device_id` `cli-uid-<uid>` in the audit log. Results
+are the same as for `approval_decision`.
+
 ## Kamu → client
+
+### `session` (CLI socket only)
+
+```json
+{"type": "session", "version": "0.2.0", "model_id": "local-model", "context_limit": 32768, "context_window": 131072, "local_approvals": true}
+```
+
+Sent once on connect, right after the first `status`. `context_limit` is the
+stored-context budget (`context.max_tokens`); `local_approvals` says whether
+`local_approval` is accepted.
 
 ### `status`
 
@@ -170,13 +194,26 @@ A piece of the reply text, in order.
 The model's reasoning. Only sent when `gateway.show_reasoning` is on. Never
 stored in context.
 
+### `tool`
+
+```json
+{"type": "tool", "message_id": "m-0001", "tool": "mail.recent_messages", "phase": "run", "args": "{}"}
+```
+
+Tool activity during a reply, sent only to the client that sent the message.
+`phase` is `run` (about to run), `done` (finished; `ok` says how), `refused`
+(`detail` says why), `draft` or `approval`. `args` is a JSON preview of the
+model's arguments, at most 300 characters; treat it as untrusted text.
+
 ### `message_done`
 
 ```json
-{"type": "message_done", "message_id": "m-0001", "conversation_id": "c-7f3a"}
+{"type": "message_done", "message_id": "m-0001", "conversation_id": "c-7f3a", "context": {"used": 1840, "limit": 32768}}
 ```
 
-The reply is complete. If a cap or timeout stopped it, the reply text says so
+The reply is complete. `context` estimates the tokens of stored context the
+next message in this conversation will carry (system prompt, tool list and
+history); past `limit` the oldest exchanges are left out. If a cap or timeout stopped it, the reply text says so
 (for example "I stopped after 8 tool calls.") and `message_done` still
 follows.
 
@@ -302,10 +339,12 @@ to the main socket.
 | --- | --- | --- |
 | `user_message`, `approval_decision`, `stop`, `status_request`, `model_load`, `model_unload`, `system_request`, `cancel` | yes | yes (but see below) |
 | `resume`, `audit_request` | `forbidden` | yes |
+| `local_approval` | `forbidden` | if `gateway.cli.approvals` is on, else `forbidden` |
 
 `approval_decision` is accepted on both sockets but only counts if its
 signature verifies against a registered device's approval key; `kamu-chat`
-has no way to produce one.
+has no way to produce one. `local_approval` is the CLI socket's own way to
+decide, and only when `gateway.cli.approvals` is on.
 
 ## Signed approvals
 

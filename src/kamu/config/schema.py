@@ -214,6 +214,9 @@ class Network(_Model):
 class CliSocket(_Model):
     enabled: bool = False
     path: SafePath = "/run/kamu/cli.sock"
+    # Let someone at the machine (in users.cli_group) approve or deny Act calls
+    # from kamu-chat, without a signed decision from a phone.
+    approvals: bool = False
 
 
 class Gateway(_Model):
