@@ -5,6 +5,8 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-21
+
 ### Fixed
 - `kamu-chat`: resizing the terminal left broken copies of the input box on screen (the
   terminal re-wraps lines already drawn, so the old drawing could not be erased exactly).
