@@ -12,9 +12,10 @@ import asyncio
 import contextlib
 import os
 import time
+from collections.abc import Callable
 from typing import Any
 
-from prompt_toolkit.application import Application
+from prompt_toolkit.application import Application, run_in_terminal
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition, has_focus
@@ -29,17 +30,23 @@ from prompt_toolkit.layout import (
     Layout,
     VSplit,
     Window,
-    WindowAlign,
 )
 from prompt_toolkit.layout.controls import BufferControl
 from prompt_toolkit.layout.processors import Processor, Transformation, TransformationInput
 from prompt_toolkit.output import ColorDepth
+from prompt_toolkit.renderer import print_formatted_text as print_to
 from prompt_toolkit.shortcuts import print_formatted_text
 from prompt_toolkit.styles import Style
+from prompt_toolkit.utils import get_cwidth
 
 from kamu.cli import render
 from kamu.cli.chat import COMMANDS, Chat
 from kamu.cli.client import KamuClient, clean
+
+# Printed entries kept for redrawing after a resize, and how long the size must
+# stay the same before redrawing.
+MAX_TRANSCRIPT = 2000
+RESIZE_SETTLE = 0.15
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 PLACEHOLDER = 'Ask Kamu anything, e.g. "anything important in my email today?"'
@@ -75,8 +82,14 @@ STYLE = Style.from_dict(
 class _Placeholder(Processor):
     def apply_transformation(self, ti: TransformationInput) -> Transformation:
         if ti.document.text == "" and ti.lineno == 0:
-            return Transformation([("class:placeholder", PLACEHOLDER)])
+            room = max(1, ti.width - 1)
+            text = PLACEHOLDER if len(PLACEHOLDER) <= room else PLACEHOLDER[: room - 1] + "…"
+            return Transformation([("class:placeholder", text)])
         return Transformation(ti.fragments)
+
+
+def _len(fragments: StyleAndTextTuples) -> int:
+    return sum(get_cwidth(t) for _, t, *_ in fragments)
 
 
 class TuiUI:
@@ -105,8 +118,17 @@ class TuiUI:
         self.ctrl_c_at = 0.0
         self.flash: tuple[str, float] | None = None
         self.input = Buffer(multiline=True, history=InMemoryHistory(), on_text_changed=self._text_changed)
+        # What has been printed above the app, to print again after a resize.
+        self.transcript: list[Callable[[int], str]] = []
+        self._reflow_handle: asyncio.TimerHandle | None = None
 
     # ---- output into the scrollback ----------------------------------------------
+    #
+    # Everything printed above the app is kept as a function of the terminal
+    # width. When the window is resized the terminal re-wraps what is on screen
+    # on its own, which breaks the app's idea of where it was drawn; so after a
+    # resize the screen is cleared and everything is printed again at the new
+    # width (see reflow).
 
     @property
     def width(self) -> int:
@@ -115,7 +137,13 @@ class TuiUI:
                 return int(self.app.output.get_size().columns)
         return 100
 
-    def emit(self, ansi: str) -> None:
+    def put(self, make: Callable[[int], str]) -> None:
+        """Print something into the scrollback, and remember how to redraw it."""
+        self.transcript.append(make)
+        del self.transcript[:-MAX_TRANSCRIPT]
+        self._write(make(self.width))
+
+    def _write(self, ansi: str) -> None:
         print_formatted_text(ANSI(ansi), style=STYLE, color_depth=_color_depth(), output=self._output())
 
     def _output(self) -> Any:
@@ -125,13 +153,41 @@ class TuiUI:
         if self.app is not None:
             self.app.invalidate()
 
+    def resized(self) -> None:
+        """Called on every SIGWINCH; reflows once the size stops changing."""
+        if self._reflow_handle is not None:
+            self._reflow_handle.cancel()
+        loop = asyncio.get_running_loop()
+        self._reflow_handle = loop.call_later(RESIZE_SETTLE, self.reflow)
+
+    def reflow(self) -> None:
+        """Clear the screen (and its scrollback) and print the transcript again."""
+        self._reflow_handle = None
+        if self.app is None or not self.app.is_running:
+            return
+        app = self.app
+
+        def redraw() -> None:
+            out = app.output
+            out.write_raw("\x1b[H\x1b[2J\x1b[3J")
+            w = int(out.get_size().columns)
+            for make in self.transcript:
+                print_to(out, ANSI(make(w) + "\n"), STYLE, color_depth=_color_depth())
+            out.flush()
+
+        self._run(run_in_terminal(redraw))
+
     # ---- UI protocol (called by Chat) ------------------------------------------------
+
+    def _banner(self) -> Callable[[int], str]:
+        info = {**self.info, "socket": self.socket}
+        return lambda w: render.banner(info, w, self.color) + "\n"
 
     def session(self, info: dict[str, Any]) -> None:
         self.info = info
         if not self.banner_shown:
             self.banner_shown = True
-            self.emit(render.banner({**info, "socket": self.socket}, self.width, self.color) + "\n")
+            self.put(self._banner())
         self.invalidate()
 
     def status(self, status: dict[str, Any]) -> None:
@@ -145,7 +201,8 @@ class TuiUI:
         self.invalidate()
 
     def user(self, text: str) -> None:
-        self.emit(render.user_echo(text, self.width, self.color) + "\n")
+        c = self.color
+        self.put(lambda w: render.user_echo(text, w, c) + "\n")
         self.busy = True
         self.started = time.monotonic()
         self.activity = "Thinking"
@@ -169,18 +226,17 @@ class TuiUI:
         self.invalidate()
 
     def _flush_reasoning(self) -> None:
-        if self.reasoning_buf.strip():
-            md = render.markdown(self.reasoning_buf.strip(), self.width - 2, self.color)
-            self.emit(render.note("∴ Thinking", "italic grey50", self.width, self.color))
-            self.emit(render.gutter(_dim(md), "  "))
+        text, c = self.reasoning_buf.strip(), self.color
+        if text:
+            self.put(lambda w: render.note("∴ Thinking", "italic grey50", w, c))
+            self.put(lambda w: render.gutter(_dim(render.markdown(text, w - 2, c)), "  "))
         self.reasoning_buf = ""
 
     def _emit_block(self, block: str) -> None:
         if not block.strip():
             return
-        md = render.markdown(block, self.width - 2, self.color)
-        first = "● " if self.first_block else "  "
-        self.emit(render.gutter(md, first) + "\n")
+        first, c = ("● " if self.first_block else "  "), self.color
+        self.put(lambda w: render.gutter(render.markdown(block, w - 2, c), first) + "\n")
         self.first_block = False
 
     def _flush_text(self) -> None:
@@ -189,31 +245,30 @@ class TuiUI:
             self._emit_block(self.buf)
         self.buf = ""
 
+    def _result(self, text: str, style: str) -> None:
+        c = self.color
+        self.put(lambda w: render.result_line(text, style, w, c) + "\n")
+
     def tool(self, ev: dict[str, Any]) -> None:
         self._flush_text()
         phase = ev.get("phase")
-        name = str(ev.get("tool", "?"))
-        w = self.width
+        name, args, c = str(ev.get("tool", "?")), ev.get("args"), self.color
+        if phase != "done":
+            self.put(lambda w: render.tool_line(name, args, w, c))
         if phase == "run":
-            self.emit(render.tool_line(name, ev.get("args"), w, self.color))
             self.activity = f"Running {clean(name)}"
         elif phase == "done":
             if ev.get("ok"):
-                self.emit(render.result_line("done", "grey50", w, self.color) + "\n")
+                self._result("done", "grey50")
             else:
-                self.emit(
-                    render.result_line(f"failed: {ev.get('detail') or 'error'}", render.ERR, w, self.color) + "\n"
-                )
+                self._result(f"failed: {ev.get('detail') or 'error'}", render.ERR)
             self.activity = "Thinking"
         elif phase == "refused":
-            self.emit(render.tool_line(name, ev.get("args"), w, self.color))
-            self.emit(render.result_line(f"refused: {ev.get('detail') or ''}", render.ERR, w, self.color) + "\n")
+            self._result(f"refused: {ev.get('detail') or ''}", render.ERR)
         elif phase == "draft":
-            self.emit(render.tool_line(name, ev.get("args"), w, self.color))
-            self.emit(render.result_line("shown as a draft below (not sent)", "grey50", w, self.color) + "\n")
+            self._result("shown as a draft below (not sent)", "grey50")
         elif phase == "approval":
-            self.emit(render.tool_line(name, ev.get("args"), w, self.color))
-            self.emit(render.result_line("needs your approval", render.WARN, w, self.color) + "\n")
+            self._result("needs your approval", render.WARN)
         # A fresh "●" for the text that follows a tool call.
         self.first_block = True
         self.invalidate()
@@ -226,26 +281,29 @@ class TuiUI:
 
     def reply_failed(self, text: str) -> None:
         self._flush_text()
-        self.emit(render.result_line(text, render.ERR if text != "interrupted" else "grey50", self.width, self.color))
+        c, style = self.color, (render.ERR if text != "interrupted" else "grey50")
+        self.put(lambda w: render.result_line(text, style, w, c))
         self._stop_busy()
 
     def _stop_busy(self) -> None:
         if self.busy:
             secs = time.monotonic() - self.started
             if secs >= 5:
-                self.emit(render.note(f"  {_fmt_secs(secs)}", "grey35", self.width, self.color) + "\n")
+                label, c = f"  {_fmt_secs(secs)}", self.color
+                self.put(lambda w: render.note(label, "grey35", w, c) + "\n")
         self.busy = False
         self.invalidate()
 
     def draft(self, msg: dict[str, Any]) -> None:
         self._flush_text()
-        self.emit(render.draft_card(msg, self.width, self.color))
+        c = self.color
+        self.put(lambda w: render.draft_card(msg, w, c))
         self.invalidate()
 
     def approval(self, msg: dict[str, Any]) -> None:
         self._flush_text()
-        local = bool(self.info.get("local_approvals"))
-        self.emit(render.approval_card(msg, self.width, local, self.color))
+        local, c = bool(self.info.get("local_approvals")), self.color
+        self.put(lambda w: render.approval_card(msg, w, local, c))
         if local and all(q.get("approval_id") != msg.get("approval_id") for q in self.queue):
             self.queue.append(msg)
             if len(self.queue) == 1:
@@ -261,7 +319,8 @@ class TuiUI:
 
     def notice(self, text: str, style: str = "muted") -> None:
         styles = {"muted": "grey50", "err": render.ERR, "warn": render.WARN, "ok": render.OK}
-        self.emit(render.note(text, styles.get(style, style), self.width, self.color))
+        st, c = styles.get(style, style), self.color
+        self.put(lambda w: render.note(text, st, w, c))
         self.invalidate()
 
     def lines(self, rows: list[tuple[str, str]]) -> None:
@@ -271,9 +330,9 @@ class TuiUI:
     def new_conversation(self, clear: bool) -> None:
         self.queue.clear()
         self.context = None
-        if clear and self.app is not None:
-            self.app.renderer.clear()
-            self.emit(render.banner({**self.info, "socket": self.socket}, self.width, self.color) + "\n")
+        if clear:
+            self.transcript = [self._banner()]
+            self.reflow()
         self.notice("New conversation.", "muted")
         self._focus_input()
 
@@ -329,30 +388,52 @@ class TuiUI:
             return [("class:hint", "  ? for shortcuts")]
         if "\n" in self.input.text:
             return [("class:hint", "  enter to send · alt+enter for a new line")]
-        return [("class:hint", "  ")]
+        return []
 
-    def _status_right(self) -> StyleAndTextTuples:
+    def _status_right(self, level: int) -> StyleAndTextTuples:
+        """The right side; ``level`` 0 is the full text, 1 shorter, 2 the least."""
+        sep = ("class:status.muted", "  ·  " if level == 0 else " · ")
         out: StyleAndTextTuples = []
         model = str(self.status_msg.get("model", "unknown"))
         cls = {"ready": "status.ok", "waking": "status.warn", "asleep": "status.muted"}.get(model, "status.muted")
         out.append((f"class:{cls}", "● "))
-        out.append(("class:status.muted", f"model {model}"))
+        if level < 2:
+            out.append(("class:status.muted", f"model {model}" if level == 0 else model))
         tools = self.status_msg.get("tools") or {}
         if tools.get("stopped"):
-            out.append(("class:status.err", "  ·  tools STOPPED"))
+            out += [sep, ("class:status.err", "tools STOPPED" if level < 2 else "STOPPED")]
         limit = (self.context or {}).get("limit") or self.info.get("context_limit")
         if isinstance(limit, int) and limit > 0:
             used = int((self.context or {}).get("used", 0))
             left = max(0, 100 - round(used * 100 / limit))
             cls = "status.err" if left < 10 else "status.warn" if left < 25 else "status.muted"
-            out.append(("class:status.muted", "  ·  "))
-            out.append(
-                (f"class:{cls}", f"context {left}% left ({render.human_tokens(used)}/{render.human_tokens(limit)})")
+            text = (
+                f"context {left}% left ({render.human_tokens(used)}/{render.human_tokens(limit)})"
+                if level == 0
+                else f"{left}% context"
+                if level == 1
+                else f"{left}%"
             )
+            if level < 2:
+                out.append(sep)
+            out.append((f"class:{cls}", text))
         if self.queue:
-            out.append(("class:status.warn", f"  ·  {len(self.queue)} waiting for approval"))
+            n = len(self.queue)
+            out += [sep, ("class:status.warn", f"{n} waiting for approval" if level == 0 else f"{n} waiting")]
         out.append(("", "  "))
         return out
+
+    def _status_row(self) -> StyleAndTextTuples:
+        """Hint on the left, status on the right; shortened to fit the width."""
+        width = self.width
+        left = self._status_left()
+        for lft in (left, []):
+            for level in (0, 1, 2):
+                right = self._status_right(level)
+                gap = width - _len(lft) - _len(right)
+                if gap >= 2 or (level == 2 and not lft):
+                    return [*lft, ("", " " * max(1, gap)), *right]
+        return []
 
     def _shortcuts(self) -> StyleAndTextTuples:
         rows = [
@@ -438,12 +519,7 @@ class TuiUI:
         )
         menu_box = _box(self.menu_window, "class:border.approval")
 
-        status_row = VSplit(
-            [
-                Window(FormattedTextControl(self._status_left), height=1),
-                Window(FormattedTextControl(self._status_right), height=1, align=WindowAlign.RIGHT),
-            ]
-        )
+        status_row = Window(FormattedTextControl(self._status_row), height=1, wrap_lines=False)
         body = HSplit(
             [
                 ConditionalContainer(
@@ -541,7 +617,7 @@ class TuiUI:
 
         @kb.add("c-l")
         def _redraw(event: KeyPressEvent) -> None:
-            event.app.renderer.clear()
+            self.reflow()
 
         @kb.add("up", filter=in_menu)
         @kb.add("k", filter=in_menu)
@@ -575,7 +651,8 @@ class TuiUI:
             self.notice("Left for later: /approvals shows it again (or decide on your phone).")
             self._focus_input()
 
-        self.app = Application(
+        self.app = _App(
+            self,
             layout=Layout(body, focused_element=self.input_window),
             key_bindings=kb,
             style=STYLE,
@@ -612,6 +689,19 @@ class TuiUI:
 
 
 _tasks: set[asyncio.Future[Any]] = set()
+
+
+class _App(Application[None]):
+    """An Application that lets the UI redraw its scrollback after a resize."""
+
+    def __init__(self, ui: TuiUI, **kw: Any) -> None:
+        super().__init__(**kw)
+        self._ui = ui
+
+    def _on_resize(self) -> None:
+        # Don't erase and redraw at once: the terminal has re-wrapped the old
+        # drawing, so the erase would miss lines. Reflow when resizing stops.
+        self._ui.resized()
 
 
 def _box(content: Any, style: str) -> HSplit:

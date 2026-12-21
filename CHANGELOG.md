@@ -5,6 +5,14 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+### Fixed
+- `kamu-chat`: resizing the terminal left broken copies of the input box on screen (the
+  terminal re-wraps lines already drawn, so the old drawing could not be erased exactly).
+  After a resize, once the size settles, the screen is cleared and the conversation is
+  printed again at the new width, so replies re-wrap too. Ctrl+L does the same on demand.
+- `kamu-chat`: the status line shortens to fit narrow terminals, and the input placeholder
+  no longer wraps.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

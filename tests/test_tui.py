@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
+import pytest
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
@@ -79,7 +80,7 @@ class Recorder(TuiUI):
         super().__init__("test.sock", color=False)
         self.printed: list[str] = []
 
-    def emit(self, ansi: str) -> None:
+    def _write(self, ansi: str) -> None:
         self.printed.append(plain(ansi))
 
     @property
@@ -172,3 +173,47 @@ async def test_app_without_local_approvals_shows_no_menu(tmp_path: Path) -> None
 
     ui = await run_app(tmp_path, keys)
     assert "Approve or deny it on your phone" in ui.text
+
+
+async def test_app_reflows_scrollback_after_resize(tmp_path: Path) -> None:
+    long = "word " * 30
+
+    async def keys(ui: Recorder, ctx: object) -> None:
+        inp, _h = ctx  # type: ignore[misc]
+        inp.send_text(long.strip() + "\r")
+        await until(lambda: not ui.busy and "You said" in ui.text)
+        # Every printed entry can be drawn again at any width, and re-wraps.
+        wide = [plain(make(120)) for make in ui.transcript]
+        narrow = [plain(make(40)) for make in ui.transcript]
+        assert len(wide) == len(narrow) >= 3
+        reply_wide = next(x for x in wide if "You said" in x)
+        reply_narrow = next(x for x in narrow if "You said" in x)
+        assert reply_narrow.count("\n") > reply_wide.count("\n")
+        assert all(len(line) <= 40 for x in narrow for line in x.split("\n"))
+        # A burst of resizes leads to a single reflow, once the size settles.
+        calls: list[int] = []
+        ui.reflow = lambda: calls.append(1)  # type: ignore[method-assign]
+        for _ in range(5):
+            ui.resized()
+        await asyncio.sleep(0.4)
+        assert calls == [1]
+
+    await run_app(tmp_path, keys)
+
+
+def test_status_line_fits_narrow_terminals(monkeypatch: pytest.MonkeyPatch) -> None:
+    ui = TuiUI("s", color=False)
+    ui.info = {"context_limit": 32768, "local_approvals": True}
+    ui.status_msg = {"model": "ready", "tools": {"stopped": False}}
+    ui.queue = [{"approval_id": "a"}]
+    width = 100
+    monkeypatch.setattr(TuiUI, "width", property(lambda self: width))
+
+    def row(w: int) -> str:
+        nonlocal width
+        width = w
+        return "".join(t for _, t, *_ in ui._status_row())
+
+    assert "context 100% left" in row(120) and "? for shortcuts" in row(120)
+    for w in (30, 40, 60, 80, 120):
+        assert len(row(w)) <= w, (w, row(w))
