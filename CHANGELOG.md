@@ -5,6 +5,25 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
+### Added
+- New `kamu-chat`: an inline terminal app in the style of Claude Code. A KAMU banner, replies
+  rendered as Markdown, tool calls as they happen, an input box with multi-line editing,
+  history and `/` command suggestions, a spinner, and a status line with model state and
+  context left. `--plain` (or a non-terminal stdin/stdout) keeps the line-by-line chat.
+- Optional terminal approvals: with `gateway.cli.approvals = true`, Act requests open an
+  Approve/Deny menu in `kamu-chat`. New CLI-only message `local_approval`, bound to the
+  stored action's hash and audited with the caller's uid. Off by default. In a tainted
+  conversation the menu starts on "No".
+- Protocol: `session` (CLI socket, on connect), `tool` events during a reply, and
+  `context: {used, limit}` on `message_done`.
+- Dependencies: `prompt-toolkit`; `rich` is now a direct dependency (it already came with
+  `textual`).
+
+### Changed
+- The model is told an Act call needs "the user's approval", no longer "on their phone".
+
 ## [0.1.1] - 2026-12-19
 
 ### Security
