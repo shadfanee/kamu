@@ -52,7 +52,7 @@ NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 LOCKED_SECTIONS = ("paths", "users", "services", "helper")
 WEB_LOCKED = ("enabled", "user", "socket", "dns_servers", "search_provider", "search_credential")
 # Which folder kamu-files serves, as which user and group, and where it listens.
-FILES_LOCKED = ("enabled", "user", "group", "root", "socket")
+FILES_LOCKED = ("enabled", "user", "group", "root", "socket", "write")
 
 
 class HelperError(Exception):

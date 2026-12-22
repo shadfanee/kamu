@@ -89,6 +89,10 @@ def _clip(value: Any, depth: int = 0) -> Any:
     return str(value)[:200]
 
 
+# The change-set tool of kamu-files, and how much of its diff goes on an approval card.
+CHANGE_TOOL = "files.apply_changes"
+CHANGE_SUMMARY_CHARS = 60_000
+
 SUMMARY_PROMPT = (
     "You write the summary that replaces the older part of a conversation between a user and Kamu, "
     "their assistant. From now on Kamu sees your summary instead of those messages. Keep what matters "
@@ -1033,8 +1037,19 @@ class Gateway:
             if why_not is not None:
                 event("refused", detail=why_not)
                 return Outcome(wrap_error(q, f"refused: {why_not}"))
+            summary = None
+            if spec.qualified == CHANGE_TOOL:
+                # kamu-files checks the set against the folder first: a set that can't apply
+                # goes back to the model instead of to the user, and the card shows the diff.
+                check = await self._check_changes(spec, d.arguments)
+                if not check.ok:
+                    event("refused", detail=check.text[:200])
+                    return Outcome(wrap_error(q, f"refused: {check.text}"))
+                summary = check.text
             event("approval")
-            approval_id, text = self._request_approval(conn, msg, spec, d.arguments, tainted, d.escalated)
+            approval_id, text = self._request_approval(
+                conn, msg, spec, d.arguments, tainted, d.escalated, summary=summary
+            )
             if approval_id is None or self.cfg.gateway.approval_wait <= 0:
                 return Outcome(text)
             return await self._await_decision(approval_id, spec, text)
@@ -1042,6 +1057,16 @@ class Gateway:
         result = await self._call(spec, d.arguments, conv, mid, d.tier)
         event("done", ok=result.ok, detail=None if result.ok else (result.error_code or "error"))
         return Outcome(self._wrap(spec, result, conv), result.text if result.ephemeral and result.ok else None)
+
+    async def _check_changes(self, spec: ToolSpec, args: dict[str, Any]) -> ToolResult:
+        provider = self.registry.providers.get(spec.server)
+        if provider is None:
+            return ToolResult(False, "the shared folder is not available", error_code="unavailable")
+        result = await provider.call("check_changes", args, self.cfg.gateway.tool_timeout)
+        if not result.ok:
+            # A tool error is kamu-files' message ("old_text was not found ..."), for the model.
+            return ToolResult(False, _clip_text(result.text, 1000), error_code=result.error_code)
+        return ToolResult(True, _clip_text(result.text, CHANGE_SUMMARY_CHARS))
 
     def _recall_problem(self, qualified: str, args: dict[str, Any]) -> str | None:
         """Why a private note can't be asked for, before the user is bothered with an approval."""
@@ -1222,6 +1247,8 @@ class Gateway:
         args: dict[str, Any],
         tainted: bool,
         escalated: str | None = None,
+        *,
+        summary: str | None = None,
     ) -> tuple[str | None, str]:
         approval_id = "apr_" + secrets.token_hex(8)
         action = {"tool": spec.qualified, "arguments": args}
@@ -1233,7 +1260,9 @@ class Gateway:
             )
         now = self.clock()
         expires = int(now) + self.cfg.gateway.approval_ttl
-        if escalated:
+        if summary is not None:
+            pass
+        elif escalated:
             summary = f"Send to the internet with {spec.qualified}: {escalated}"
         elif spec.qualified == "kamu.remember":
             summary = remember_summary(args)

@@ -361,7 +361,8 @@ class Files(_Model):
     It runs as its own user, whose only access to the folder is the share
     group, behind a Unix socket only the gateway can open, with no network.
     The gateway has no access to the folder. The folder's contents are
-    untrusted data. Read-only for now.
+    untrusted data. With ``write``, Kamu can also change files, in change
+    sets the user approves one by one.
     """
 
     enabled: bool = False
@@ -376,6 +377,14 @@ class Files(_Model):
     list_max_entries: Annotated[int, Field(ge=10, le=10_000)] = 500
     search_max_results: Annotated[int, Field(ge=1, le=1000)] = 50
     search_max_files: Annotated[int, Field(ge=10, le=100_000)] = 5000
+    # Change sets (files.apply_changes, always approved by the user). Off: read-only.
+    write: bool = False
+    # Largest file Kamu writes, changes per set, the folder's total size, and
+    # how long earlier versions of changed and deleted files stay in the trash.
+    write_max_bytes: Annotated[int, Field(ge=1000, le=20_000_000)] = 512_000
+    max_changes: Annotated[int, Field(ge=1, le=100)] = 20
+    max_total_bytes: Annotated[int, Field(ge=1_000_000, le=10_000_000_000_000)] = 1_000_000_000
+    trash_days: Annotated[int, Field(ge=1, le=3650)] = 30
     # Gateway-side timeout for one call to kamu-files.
     timeout: Annotated[float, Field(gt=0, le=600)] = 30
 

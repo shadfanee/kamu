@@ -260,6 +260,35 @@ def action_json(msg: dict[str, Any], max_lines: int = 16) -> str:
     return "\n".join(lines)
 
 
+CHANGE_TOOL = "files.apply_changes"
+
+
+def change_lines(msg: dict[str, Any], max_lines: int) -> list[tuple[str, str]]:
+    """A change set's diff from the approval summary, as (kind, line): kind is
+    "add", "del", "head", "warn" or "" (context)."""
+    lines = clean(str(msg.get("summary") or "")).split("\n")
+    out: list[tuple[str, str]] = []
+    for ln in lines:
+        if ln.startswith("⚠"):
+            kind = "warn"
+        elif ln.startswith("+"):
+            kind = "add"
+        elif ln.startswith("-"):
+            kind = "del"
+        elif ln.startswith(("create ", "edit ", "move ", "make folder ", "delete ", "@@")) or ln.endswith(
+            "in the shared folder:"
+        ):
+            kind = "head"
+        else:
+            kind = ""
+        out.append((kind, ln))
+    if len(out) > max_lines:
+        rest = len(out) - max_lines + 1
+        warn = [x for x in out[max_lines - 1 :] if x[0] == "warn"]
+        out = [*out[: max_lines - 1 - len(warn)], ("", f"… {rest} more lines"), *warn]
+    return out
+
+
 def approval_reason(msg: dict[str, Any]) -> str | None:
     """The reason a normally free web call needs approval, from the request's summary."""
     summary = clean(str(msg.get("summary") or ""))
@@ -275,6 +304,8 @@ def approval_reason(msg: dict[str, Any]) -> str | None:
         }.get(kind, "Kamu would keep this note and use it in every future conversation.")
     if action.get("tool") == "kamu.recall_private":
         return "Kamu asks to read a private note. It is used for this reply only and not kept."
+    if action.get("tool") == CHANGE_TOOL:
+        return "Kamu would change files in the shared folder: all of these changes, or none."
     return None
 
 
@@ -285,7 +316,12 @@ def approval_card(msg: dict[str, Any], width: int, local: bool, color: bool = Tr
     head = Text("Kamu wants to run ", style="bold")
     head.append(tool, style=f"bold {ACCENT}")
     grid.add_row(head)
-    grid.add_row(Text(action_json(msg), style=MUTED))
+    if tool == CHANGE_TOOL:
+        styles = {"add": OK, "del": ERR, "head": "bold", "warn": WARN, "": MUTED}
+        for kind, line in change_lines(msg, 200):
+            grid.add_row(Text(line, style=styles[kind]))
+    else:
+        grid.add_row(Text(action_json(msg), style=MUTED))
     why = approval_reason(msg)
     if why:
         grid.add_row(Text(f"Why you're asked: {why}", style=WARN))

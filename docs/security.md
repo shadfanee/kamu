@@ -85,7 +85,9 @@ Limits live in code and in the operating system, never in the prompt.
   Anything you put in the folder, the model can read and quote: keep keys,
   `.env` files and passwords out of it. kamu-files runs with no network and
   never follows links; the gateway has no access to the folder at all
-  ([files.md](files.md)).
+  ([files.md](files.md)). With `files.write`, every change set is an Act
+  approval showing its diff; read it, since code Kamu writes is code you
+  will run.
 * **Summaries are model-written.** Auto-compact replaces old turns with a
   summary the model writes, with no tools. It can lose or garble details, and
   an injected instruction can survive in it in the model's own words. So a

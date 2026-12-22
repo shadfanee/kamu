@@ -33,7 +33,8 @@ by the prompt.
   without your approval ([docs/web.md](docs/web.md)).
 * **A shared folder**: optional folder you and Kamu both use for projects.
   Kamu lists, reads and searches it through a separate service with no
-  network; the gateway can't read it, links are never followed, and the
+  network, and changes it only in change sets you approve with the diff in
+  front of you; the gateway can't read it, links are never followed, and the
   contents count as untrusted ([docs/files.md](docs/files.md)).
 * **Time and location**: built-in tools for the current time and your
   (operator-set) location, and today's date in the prompt.
@@ -114,7 +115,7 @@ http://127.0.0.1:8000/v1 --backend openai`.
 | `kamu-ctl` | members of the CLI group | control panel (no arguments) or `status`, `stop`, `resume`, `model load/unload`, `audit`, `memory`, `config check/diff/render` |
 | `kamu-ctl` (helper parts) | members of the admin group | `services`, `restart`, `journal`, `users`, `firewall reload`, `config apply`, `policy apply` |
 | `kamu-web` | systemd, as the web user, socket activated | web search and page fetch for the gateway (optional, [docs/web.md](docs/web.md)) |
-| `kamu-files` | systemd, as the files user, socket activated | the shared folder for the gateway, read-only (optional, [docs/files.md](docs/files.md)) |
+| `kamu-files` | systemd, as the files user, socket activated | the shared folder for the gateway: reads, and approved change sets (optional, [docs/files.md](docs/files.md)) |
 | `kamu-helper` | systemd, as root, socket activated | the fixed verbs above; see [docs/security.md](docs/security.md#the-helper) |
 | `kamu-dev` | anyone | fake model and MCP server, a shared folder, plus a gateway in a temp folder |
 

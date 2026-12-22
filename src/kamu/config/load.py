@@ -114,8 +114,19 @@ def check_policy_against_config(cfg: KamuConfig, policy: Policy) -> list[str]:
             )
         if server == "web" and cfg.web.enabled and rule.tier is not Tier.NEVER and not rule.egress:
             problems.append(f"policy tool {name!r}: kamu-web tools reach the internet; mark them egress = true")
-        if server == "files" and cfg.files.enabled and rule.tier not in (Tier.READ, Tier.NEVER):
-            problems.append(f"policy tool {name!r}: kamu-files tools only read for now; make them read or never")
+        if server == "files" and cfg.files.enabled and rule.tier is not Tier.NEVER:
+            if name == "files.apply_changes":
+                if not cfg.files.write:
+                    problems.append(f"policy tool {name!r}: files.write is off in kamu.toml")
+                elif rule.tier is not Tier.ACT:
+                    problems.append(
+                        f"policy tool {name!r}: must be act (each change set needs your approval) or never; "
+                        "the gateway refuses it at any other tier"
+                    )
+            elif name == "files.check_changes":
+                problems.append(f"policy tool {name!r}: the gateway runs it itself before an approval; leave it out")
+            elif rule.tier is not Tier.READ:
+                problems.append(f"policy tool {name!r}: kamu-files' reading tools are read tier (or never)")
     if any(r.egress and r.tier is not Tier.NEVER for r in policy.tools.values()) and not any(
         r.private for r in policy.tools.values()
     ):

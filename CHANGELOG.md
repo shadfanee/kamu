@@ -5,6 +5,28 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+
+### Added
+- Change sets in the shared folder (`files.write`, off by default; `docs/files.md`):
+  `files.apply_changes` creates, edits (exact text replacement), moves, makes folders and
+  deletes (to the trash), up to `files.max_changes` per set, all or nothing.
+  - Always Act tier (the gateway refuses it at any other). Before asking, the gateway has
+    kamu-files check the set against the folder (`files.check_changes`, not offered to the
+    model): a set that can't apply goes back to the model, and the approval card's summary is
+    the set's diff. kamu-chat shows it coloured, with files that can run code flagged.
+  - Applied after a second check; a failed step undoes the ones before it. New files never
+    overwrite anything that appeared meanwhile.
+  - Never inside `.git/`, `.hg/`, `.svn/`, `.vscode/`, `.idea/`, `.direnv/`, to `.envrc` or
+    `.desktop` files. Files Kamu writes are mode 0660, never executable.
+  - Earlier versions of edited and deleted files, with a manifest of fingerprints, go to
+    `.kamu-trash/` for `files.trash_days`; the model can't see it.
+  - With writes on, the unit gets `ReadWritePaths=` for the folder and `UMask=0007`.
+- `kamu-dev`'s shared folder accepts change sets.
+
+### Changed
+- The helper also refuses changes to `files.write`.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added

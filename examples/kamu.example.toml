@@ -190,7 +190,8 @@ dns_servers = ["127.0.0.53"]
 
 [files]
 # kamu-files: a folder you share with Kamu, as the tools "files.list",
-# "files.read", "files.search" and "files.info" (read-only for now). It runs as
+# "files.read", "files.search" and "files.info", and with write = true
+# "files.apply_changes". It runs as
 # its own user, whose only access to the folder is the share group, behind a
 # Unix socket only the gateway can open, with no network. The gateway can't
 # read the folder itself. Everything in it is untrusted data. See
@@ -210,6 +211,17 @@ read_max_chars = 10000
 list_max_entries = 500
 search_max_results = 50
 search_max_files = 5000
+# Change sets: Kamu may also create, edit, move and delete files, through
+# files.apply_changes (always Act tier: you approve every set, seeing the
+# diff). It never writes inside .git/, .vscode/, .idea/ or to .envrc, and
+# files it writes are never executable. Default: false (read-only).
+write = true
+# Largest file it writes, changes per set, the folder's total size, and days
+# that earlier versions of changed and deleted files stay in .kamu-trash/.
+write_max_bytes = 512000
+max_changes = 20
+max_total_bytes = 1000000000
+trash_days = 30
 # The gateway's time limit for one call to kamu-files (default 30).
 timeout = 30
 

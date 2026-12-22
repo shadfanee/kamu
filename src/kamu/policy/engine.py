@@ -51,7 +51,8 @@ class Decision:
 MAX_ARG_BYTES = 64_000
 
 # Built-in tools that change what Kamu keeps: refused unless the policy makes them Act.
-ACT_ONLY = frozenset({"kamu.remember", "kamu.recall_private"})
+# Always Act tier: the user approves every use, whatever the policy says.
+ACT_ONLY = frozenset({"kamu.remember", "kamu.recall_private", "files.apply_changes"})
 
 
 def parse_arguments(raw: str) -> tuple[dict[str, Any] | None, str | None]:

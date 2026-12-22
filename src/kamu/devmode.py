@@ -23,6 +23,7 @@ from kamu.config.schema import KamuConfig
 from kamu.fakes.fake_mcp import FakeMcpState, build_http_app
 from kamu.fakes.fake_model import FakeModel, Lifecycle
 from kamu.fakes.serve import serve
+from kamu.files.changes import ChangeSets
 from kamu.files.server import build_app as build_files_app
 from kamu.files.share import Share
 from kamu.gateway.app import RuntimePaths, build_gateway, run, setup_logging
@@ -44,6 +45,7 @@ DEV_POLICY: dict[str, Any] = {
         "files.read": {"tier": "read"},
         "files.search": {"tier": "read"},
         "files.info": {"tier": "read"},
+        "files.apply_changes": {"tier": "act"},
     },
 }
 
@@ -134,8 +136,12 @@ async def amain(a: argparse.Namespace) -> None:
             share = d / "share"
             if not share.exists():
                 share.mkdir(mode=0o700)
-                (share / "README.md").write_text("# Dev share\n\nKamu can read this folder in dev mode.\n")
-            files_url = await stack.enter_async_context(serve(build_files_app(Share(str(share)), DEV_HOSTS)))
+                (share / "README.md").write_text(
+                    "# Dev share\n\nKamu can read this folder, and change it with your approval, in dev mode.\n"
+                )
+            files_url = await stack.enter_async_context(
+                serve(build_files_app(Share(str(share)), DEV_HOSTS, ChangeSets(Share(str(share)))))
+            )
         cfg = dev_config(model_url, backend, mcp_url, files_url)
         rt = RuntimePaths(
             state_dir=d / "state",

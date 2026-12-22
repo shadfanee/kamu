@@ -275,7 +275,7 @@ def test_policy_files_tools_only_read() -> None:
         {"version": 1, "tools": {"files.read": {"tier": "read"}, "files.list": {"tier": "act"}}}
     )
     problems = check_policy_against_config(cfg, policy)
-    assert any("files.list" in p and "only read" in p for p in problems)
+    assert any("files.list" in p and "read tier" in p for p in problems)
     assert not any("files.read" in p for p in problems)
 
 

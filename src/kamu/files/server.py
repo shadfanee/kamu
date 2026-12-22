@@ -13,15 +13,16 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.types import ASGIApp
 
 from kamu import __version__
+from kamu.files.changes import ChangeSets, WriteLimits
 from kamu.files.share import MAX_PATH, Limits, Share, ShareError
 
 log = logging.getLogger("kamu.files")
@@ -38,7 +39,32 @@ PathArg = Annotated[
 ]
 
 
-def build_server(share: Share) -> MCPServer:
+class Change(BaseModel):
+    """One change in a change set."""
+
+    model_config = ConfigDict(extra="forbid")
+    op: Literal["create", "edit", "move", "mkdir", "delete"] = Field(
+        description="create a new file, edit one, move or rename, make a folder, or delete (to the trash)"
+    )
+    path: str = Field(max_length=MAX_PATH, description="The file or folder, inside the shared folder")
+    content: str | None = Field(None, description="create: the whole file's text")
+    old_text: str | None = Field(
+        None, description="edit: the exact text to replace, copied from the file; it must appear exactly once"
+    )
+    new_text: str | None = Field(None, description="edit: the text that replaces old_text")
+    to: str | None = Field(None, max_length=MAX_PATH, description="move: the new path")
+
+
+CHANGES_DOC = (
+    "Ops: create (path, content: a new file), edit (path, old_text, new_text: replace text that appears "
+    "exactly once; read the file first and copy old_text exactly), move (path, to), mkdir (path), delete "
+    "(path; goes to the trash). Each path once per set. Files are never executable, and nothing is "
+    "written inside .git/, .vscode/, .idea/ or to .envrc."
+)
+
+
+def build_server(share: Share, changes: ChangeSets | None = None) -> MCPServer:
+    """``changes``: the change-set tools (writes); None serves the folder read-only."""
     mcp = MCPServer(name="kamu-files", version=__version__, log_level="WARNING")
 
     def run(fn: Any, *args: Any) -> str:
@@ -98,11 +124,36 @@ def build_server(share: Share) -> MCPServer:
     async def info(path: PathArg) -> str:
         return run(share.info, path)
 
+    if changes is None:
+        return mcp
+    sets = changes
+
+    def dump(items: list[Change]) -> list[dict[str, Any]]:
+        return [c.model_dump(exclude_none=True) for c in items]
+
+    @mcp.tool(
+        name="apply_changes",
+        description=(
+            "Change files in the shared folder: one or more changes, applied together or not at all. "
+            "The user approves each change set, seeing the diff, before it runs. Group related changes "
+            "into one set (at most 20). " + CHANGES_DOC
+        ),
+    )
+    async def apply_changes(changes: Annotated[list[Change], Field(min_length=1, max_length=100)]) -> str:
+        return run(sets.apply, dump(changes))
+
+    @mcp.tool(
+        name="check_changes",
+        description="Check a change set without applying it, and describe it as a diff. " + CHANGES_DOC,
+    )
+    async def check_changes(changes: Annotated[list[Change], Field(min_length=1, max_length=100)]) -> str:
+        return run(sets.check, dump(changes))
+
     return mcp
 
 
-def build_app(share: Share, hosts: tuple[str, ...] = ("localhost",)) -> ASGIApp:
-    mcp = build_server(share)
+def build_app(share: Share, hosts: tuple[str, ...] = ("localhost",), changes: ChangeSets | None = None) -> ASGIApp:
+    mcp = build_server(share, changes)
     # Reached only through a Unix socket that the gateway alone may open; the
     # Host header is then always "localhost". ``hosts`` adds 127.0.0.1:PORT in development.
     security = TransportSecuritySettings(
@@ -125,9 +176,15 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--list-max-entries", type=int, default=500)
     ap.add_argument("--search-max-results", type=int, default=50)
     ap.add_argument("--search-max-files", type=int, default=5000)
+    ap.add_argument("--write", action="store_true", help="offer change sets (the unit must let it write)")
+    ap.add_argument("--write-max-bytes", type=int, default=512_000)
+    ap.add_argument("--max-changes", type=int, default=20)
+    ap.add_argument("--max-total-bytes", type=int, default=1_000_000_000)
+    ap.add_argument("--trash-days", type=int, default=30)
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    # File names and contents stay out of the journal; the gateway's audit log is the record.
+    # Contents stay out of the journal. Applied change sets are logged (paths and hashes);
+    # the gateway's audit log has the approved arguments.
     logging.getLogger("mcp").setLevel(logging.WARNING)
 
     if not os.path.isabs(a.root):
@@ -144,8 +201,22 @@ def main(argv: list[str] | None = None) -> None:
         share.list_dir(".")
     except ShareError as e:
         raise SystemExit(f"kamu-files: {e} ({a.root})") from None
-    app = build_app(share, ("localhost", f"127.0.0.1:{a.port}") if a.port else ("localhost",))
-    log.info("kamu-files %s ready (read-only)", __version__)
+    sets = None
+    if a.write:
+        sets = ChangeSets(
+            share,
+            WriteLimits(
+                write_max_bytes=max(1000, a.write_max_bytes),
+                max_changes=max(1, min(100, a.max_changes)),
+                max_total_bytes=max(1_000_000, a.max_total_bytes),
+                trash_days=max(1, a.trash_days),
+            ),
+        )
+        # Group members (the user) can read and change what Kamu writes; others get nothing.
+        os.umask(0o007)
+    hosts = ("localhost", f"127.0.0.1:{a.port}") if a.port else ("localhost",)
+    app = build_app(share, hosts, sets)
+    log.info("kamu-files %s ready (%s)", __version__, "change sets with approval" if sets else "read-only")
     common: dict[str, Any] = {
         "log_level": "warning",
         "access_log": False,

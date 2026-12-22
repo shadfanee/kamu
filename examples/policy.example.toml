@@ -80,6 +80,10 @@ tier = "read"
 [tools."files.info"]
 tier = "read"
 
+# Change sets, with [files] write = true. Always act: you approve each set.
+[tools."files.apply_changes"]
+tier = "act"
+
 [tools."kamu.draft_reply"]
 tier = "draft"
 
@@ -105,4 +109,5 @@ default = [
   "files.read",
   "files.search",
   "files.info",
+  "files.apply_changes",
 ]

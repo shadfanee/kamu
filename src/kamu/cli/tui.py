@@ -72,6 +72,8 @@ STYLE = Style.from_dict(
         "menu.tool": f"{render.ACCENT} bold",
         "menu.args": "#a0a0a0",
         "menu.warn": render.WARN,
+        "menu.add": render.OK,
+        "menu.del": render.ERR,
         "menu.selected": f"{render.ACCENT} bold",
         "menu.option": "",
         "menu.hint": "#808080",
@@ -467,8 +469,14 @@ class TuiUI:
             ("class:menu.tool", tool),
             ("", "\n"),
         ]
-        for line in render.action_json(req, max_lines=10).split("\n"):
-            out.append(("class:menu.args", f"  {line}\n"))
+        if tool == render.CHANGE_TOOL:
+            # The full diff is in the scrollback card above; the menu shows its start.
+            styles = {"add": "class:menu.add", "del": "class:menu.del", "warn": "class:menu.warn"}
+            for kind, line in render.change_lines(req, 16):
+                out.append((styles.get(kind, "class:menu.args"), f"  {line}\n"))
+        else:
+            for line in render.action_json(req, max_lines=10).split("\n"):
+                out.append(("class:menu.args", f"  {line}\n"))
         why = render.approval_reason(req)
         if why:
             out.append(("class:menu.warn", f"Why you're asked: {why}\n"))
