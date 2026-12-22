@@ -306,6 +306,8 @@ def approval_reason(msg: dict[str, Any]) -> str | None:
         return "Kamu asks to read a private note. It is used for this reply only and not kept."
     if action.get("tool") == CHANGE_TOOL:
         return "Kamu would change files in the shared folder: all of these changes, or none."
+    if action.get("tool") == "term.run":
+        return "Kamu would run this command in its sandbox: no network, on a scratch copy; your files don't change."
     return None
 
 

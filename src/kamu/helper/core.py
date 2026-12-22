@@ -53,6 +53,8 @@ LOCKED_SECTIONS = ("paths", "users", "services", "helper")
 WEB_LOCKED = ("enabled", "user", "socket", "dns_servers", "search_provider", "search_credential")
 # Which folder kamu-files serves, as which user and group, and where it listens.
 FILES_LOCKED = ("enabled", "user", "group", "root", "socket", "write")
+# Whether the sandbox exists, as whom it runs, its shell and its limits.
+TERM_LOCKED = ("enabled", "user", "socket", "shell", "cpu_quota", "max_copy_bytes")
 
 
 class HelperError(Exception):
@@ -96,6 +98,11 @@ def locked_changes(cur: KamuConfig, new: KamuConfig) -> list[str]:
     for key in FILES_LOCKED:
         if a["files"][key] != b["files"][key]:
             out.append(f"files.{key} can't be changed here (use the installer)")
+    for key in TERM_LOCKED:
+        if a["term"][key] != b["term"][key]:
+            out.append(f"term.{key} can't be changed here (use the installer)")
+    if a["units"]["term"] != b["units"]["term"]:
+        out.append("units.term can't be changed here (use the installer)")
     return out
 
 

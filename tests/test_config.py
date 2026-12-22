@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from kamu.config.load import ConfigError, check_host, load_config, parse_config
+from kamu.config.load import ConfigError, check_host, config_warnings, load_config, parse_config
 from kamu.config.schema import KamuConfig
 
 from .conftest import EXAMPLES
@@ -23,8 +23,10 @@ def test_example_config_is_valid() -> None:
     cfg = load_config(EXAMPLES / "kamu.example.toml")
     assert cfg.network.llama_swap_port == 5790
     assert cfg.model_base_url == "http://127.0.0.1:5790"
-    assert cfg.context_max_tokens == 32768 - 8192
+    assert cfg.context_max_tokens == 24576
     assert [m.name for m in cfg.mcp] == ["mail"]
+    assert [m.name for m in cfg.mcp_servers] == ["mail", "web", "files", "term"]
+    assert config_warnings(cfg) == []  # the example is sized so one turn always fits
 
 
 def test_empty_config_uses_safe_defaults() -> None:

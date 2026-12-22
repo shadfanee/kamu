@@ -34,7 +34,8 @@ from kamu.files.share import _DIR_FLAGS, Share, ShareError, _size, decode_text, 
 log = logging.getLogger("kamu.files")
 
 TRASH = ".kamu-trash"
-OPS = ("create", "edit", "move", "mkdir", "delete")
+OPS = ("create", "edit", "replace", "move", "mkdir", "delete")
+_HEX64 = frozenset("0123456789abcdef")
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 PREVIEW_LINES = 400
 
@@ -45,6 +46,8 @@ class WriteLimits:
     max_changes: int = 20
     max_total_bytes: int = 1_000_000_000
     trash_days: int = 30
+    # A delete with base_sha256 reads the file to compare; larger files can't be checked.
+    read_max_bytes_for_delete: int = 50_000_000
 
 
 @dataclass
@@ -73,6 +76,15 @@ def _text(item: dict[str, Any], key: str) -> str:
         raise ShareError(f"{item.get('op')}: '{key}' must be text")
     if "\x00" in v:
         raise ShareError(f"{item.get('op')}: '{key}' contains a NUL character")
+    return v
+
+
+def _base(item: dict[str, Any], *, required: bool) -> str | None:
+    v = item.get("base_sha256")
+    if v is None and not required:
+        return None
+    if not isinstance(v, str) or len(v) != 64 or not set(v) <= _HEX64:
+        raise ShareError(f"{item.get('op')}: base_sha256 must be the file's SHA-256 as 64 lowercase hex digits")
     return v
 
 
@@ -116,7 +128,7 @@ class ChangeSets:
                 raise ShareError(f"unknown op {op!r}; use one of {', '.join(OPS)}")
             steps.append(self._check(op, item))
         self._check_overlap(steps)
-        added = sum(len(s.content) for s in steps if s.op in ("create", "edit"))
+        added = sum(len(s.content) for s in steps if s.op in ("create", "edit", "replace"))
         if added and self._usage(lim.max_total_bytes) + added > lim.max_total_bytes:
             raise ShareError(f"the shared folder would grow past its {_size(lim.max_total_bytes)} limit")
         return steps
@@ -157,6 +169,21 @@ class ChangeSets:
             return Step(
                 op, parts, content=data, before_sha=_sha(raw), lines=[f"edit {shown}", *_diff(shown, current, updated)]
             )
+        if op == "replace":
+            # A whole new content for a file that must still be exactly as it was
+            # (base_sha256): how a terminal workspace's changes come back.
+            text = _text(item, "content")
+            base = _base(item, required=True)
+            data = text.encode("utf-8")
+            if len(data) > lim.write_max_bytes:
+                raise ShareError(f"replace {shown}: more than the {_size(lim.write_max_bytes)} limit")
+            with self.share._dir(parts[:-1]) as d:
+                raw = self.share._read_bytes(d, parts[-1], shown, lim.write_max_bytes)
+            if _sha(raw) != base:
+                raise ShareError(f"replace {shown}: the file changed in the shared folder since it was copied")
+            was = decode_text(raw)
+            body = _diff(shown, was, text) if was is not None else ["(was not text; replaced in full)"]
+            return Step(op, parts, content=data, before_sha=base, lines=[f"edit {shown}", *body])
         if op == "move":
             to = _target(item.get("to"))
             st = self._lstat(parts, f"move {shown}")
@@ -169,6 +196,14 @@ class ChangeSets:
             return Step(op, parts, lines=[f"make folder {shown}/"])
         # delete
         st = self._lstat(parts, f"delete {shown}")
+        guard = _base(item, required=False)
+        if guard is not None:
+            if not stat.S_ISREG(st.st_mode):
+                raise ShareError(f"delete {shown}: base_sha256 is only for files")
+            with self.share._dir(parts[:-1]) as d:
+                raw = self.share._read_bytes(d, parts[-1], shown, lim.read_max_bytes_for_delete)
+            if _sha(raw) != guard:
+                raise ShareError(f"delete {shown}: the file changed in the shared folder since it was copied")
         if stat.S_ISDIR(st.st_mode):
             what = f"folder {shown}/ and everything in it"
         elif stat.S_ISREG(st.st_mode):
@@ -275,7 +310,7 @@ class ChangeSets:
             out.append("")
             out += s.lines
             target = s.to or s.parts
-            if s.op in ("create", "edit", "move") and runs_code(target):
+            if s.op in ("create", "edit", "replace", "move") and runs_code(target):
                 warn.append(show(target))
         if len(out) > PREVIEW_LINES:
             more = len(out) - PREVIEW_LINES
@@ -334,7 +369,7 @@ class ChangeSets:
             undo.append(lambda: self._unlink(s.parts))
             manifest.append(f"created {s.shown} (sha256 {_sha(s.content)[:16]})")
             return False
-        if s.op == "edit":
+        if s.op in ("edit", "replace"):
             with root._dir(s.parts[:-1]) as d:
                 raw = root._read_bytes(d, s.parts[-1], s.shown, self.limits.write_max_bytes)
                 if _sha(raw) != s.before_sha:
@@ -345,7 +380,8 @@ class ChangeSets:
                 self._new_file(d, s.parts[-1], s.content, mode, replace=True)
             undo.append(lambda: self._restore(s.parts, raw, mode))
             note = ", no longer executable" if st.st_mode & 0o111 else ""
-            manifest.append(f"edited {s.shown} (sha256 {_sha(raw)[:16]} → {_sha(s.content)[:16]}{note})")
+            verb = "edited" if s.op == "edit" else "replaced"
+            manifest.append(f"{verb} {s.shown} (sha256 {_sha(raw)[:16]} → {_sha(s.content)[:16]}{note})")
             return True
         if s.op == "move":
             with root._dir(s.parts[:-1]) as src, self._parents(s.to[:-1], undo) as dst:

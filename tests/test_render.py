@@ -53,6 +53,8 @@ def test_bundle_paths_and_actions() -> None:
         "/etc/systemd/system/kamu-web.service",
         "/etc/systemd/system/kamu-files.socket",
         "/etc/systemd/system/kamu-files.service",
+        "/etc/systemd/system/kamu-term.socket",
+        "/etc/systemd/system/kamu-term.service",
     }
     assert by_path["/etc/systemd/system/kamu-files.service"].restart == ("kamu-files.service",)
     assert by_path["/etc/systemd/system/kamu-web.service"].restart == ("kamu-web.service",)

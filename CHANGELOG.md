@@ -5,6 +5,36 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+
+### Added
+- The terminal (`[term]`, `docs/term.md`): `kamu-term`, an MCP server that runs commands in a
+  systemd sandbox on scratch copies of projects from the shared folder.
+  - `term.run` is always Act tier: the user approves every command (the card shows it). One
+    command at a time, a time limit (`term.command_timeout`, at most `command_timeout_max`), no
+    input, a minimal environment, output capped and stripped of terminal escapes. When it ends,
+    times out or is stopped (`/stop`), its process group and every other process of the user
+    are killed.
+  - The unit: its own user, no network (`PrivateNetwork=`, `IPAddressDeny=any`, Unix sockets
+    only, and a firewall rule), `ProtectSystem=strict` with the shared folder read-only, no
+    homes, nothing of kamu's, no devices, no privileges or namespaces, a system-call filter,
+    `CPUQuota=`, `MemoryMax=` and `TasksMax=`.
+  - `term.status` and `term.reset` show and renew the workspace. `term.propose_changes` turns
+    the workspace's changes into one `files.apply_changes` approval, which the gateway builds
+    directly (the model never carries the contents); each step requires the shared folder's
+    file to be unchanged since it was copied.
+- Change sets: `replace` (a file's whole content, given its current `base_sha256`) and
+  `delete` with an optional `base_sha256`.
+- `[[mcp]] call_timeout`: a per-server limit for one call, instead of `gateway.tool_timeout`.
+- `kamu-dev --term`: the terminal tools, not sandboxed (it says so).
+- `config-check` warns when `term.command_timeout_max` doesn't fit in `gateway.request_timeout`.
+
+### Changed
+- The helper refuses changes to `term.enabled`, `user`, `socket`, `shell`, `cpu_quota`,
+  `max_copy_bytes` and `[units.term]`.
+- The example config uses a 64k context window and a 24k history budget, so one turn always
+  fits.
+
 ## [0.8.0] - 2026-12-22
 
 ### Added

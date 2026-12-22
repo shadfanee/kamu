@@ -127,6 +127,21 @@ def check_policy_against_config(cfg: KamuConfig, policy: Policy) -> list[str]:
                 problems.append(f"policy tool {name!r}: the gateway runs it itself before an approval; leave it out")
             elif rule.tier is not Tier.READ:
                 problems.append(f"policy tool {name!r}: kamu-files' reading tools are read tier (or never)")
+        if server == "term" and cfg.term.enabled and rule.tier is not Tier.NEVER:
+            if name == "term.run" and rule.tier is not Tier.ACT:
+                problems.append(
+                    f"policy tool {name!r}: must be act (you approve every command) or never; "
+                    "the gateway refuses it at any other tier"
+                )
+            elif name != "term.run" and rule.tier is not Tier.READ:
+                problems.append(f"policy tool {name!r}: kamu-term's other tools are read tier (or never)")
+            if name == "term.propose_changes" and not (
+                cfg.files.write and policy.tier_of("files.apply_changes") is Tier.ACT
+            ):
+                problems.append(
+                    f"policy tool {name!r}: needs files.write and files.apply_changes at act, "
+                    "since its changes come back as a change set"
+                )
     if any(r.egress and r.tier is not Tier.NEVER for r in policy.tools.values()) and not any(
         r.private for r in policy.tools.values()
     ):
@@ -150,6 +165,11 @@ def config_warnings(cfg: KamuConfig) -> list[str]:
     g = cfg.gateway
     tools = int(g.max_tool_calls * g.tool_result_max_chars / CHARS_PER_TOKEN)
     worst = cfg.context_max_tokens + tools + cfg.context.reserve_tokens
+    if cfg.term.enabled and cfg.term.command_timeout_max + 30 > g.request_timeout:
+        warnings.append(
+            f"term.command_timeout_max ({cfg.term.command_timeout_max}s) leaves no room in gateway.request_timeout "
+            f"({g.request_timeout}s): a long command would end the reply; raise request_timeout"
+        )
     if worst > cfg.model.context_window:
         warnings.append(
             f"one turn can need about {worst} tokens (history {cfg.context_max_tokens} + {g.max_tool_calls} tool "

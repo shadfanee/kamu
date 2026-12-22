@@ -92,6 +92,8 @@ def _clip(value: Any, depth: int = 0) -> Any:
 # The change-set tool of kamu-files, and how much of its diff goes on an approval card.
 CHANGE_TOOL = "files.apply_changes"
 CHANGE_SUMMARY_CHARS = 60_000
+# kamu-term's export: its result becomes a files.apply_changes approval, never model input.
+TERM_EXPORT = "term.propose_changes"
 
 SUMMARY_PROMPT = (
     "You write the summary that replaces the older part of a conversation between a user and Kamu, "
@@ -1053,10 +1055,63 @@ class Gateway:
             if approval_id is None or self.cfg.gateway.approval_wait <= 0:
                 return Outcome(text)
             return await self._await_decision(approval_id, spec, text)
+        if spec.qualified == TERM_EXPORT:
+            return await self._term_changes(conn, msg, spec, d.arguments, tainted, event)
         event("run")
         result = await self._call(spec, d.arguments, conv, mid, d.tier)
         event("done", ok=result.ok, detail=None if result.ok else (result.error_code or "error"))
         return Outcome(self._wrap(spec, result, conv), result.text if result.ephemeral and result.ok else None)
+
+    async def _term_changes(
+        self,
+        conn: Conn,
+        msg: m.UserMessage,
+        spec: ToolSpec,
+        args: dict[str, Any],
+        tainted: bool,
+        event: Callable[..., None],
+    ) -> Outcome:
+        """The workspace's changes, as one change set for the user to approve. The model
+        never carries the files' contents: kamu-term hands them to the approval directly."""
+        q = spec.qualified
+        files_spec = self.registry.tools.get(CHANGE_TOOL)
+        if files_spec is None or self.policy.tier_of(CHANGE_TOOL) is not Tier.ACT:
+            why = "the shared folder takes no change sets (files.write is off or files.apply_changes isn't allowed)"
+            event("refused", detail=why)
+            return Outcome(wrap_error(q, f"refused: {why}"))
+        event("run")
+        result = await self._call(spec, args, msg.conversation_id, msg.message_id, Tier.READ)
+        event("done", ok=result.ok, detail=None if result.ok else (result.error_code or "error"))
+        if not result.ok:
+            return Outcome(self._wrap(spec, result, msg.conversation_id))
+        try:
+            data = json.loads(result.text)
+            changes = data["changes"]
+            skipped = [str(x)[:300] for x in data.get("skipped") or []][:30]
+            more = int(data.get("more") or 0)
+            if not isinstance(changes, list) or not all(isinstance(c, dict) for c in changes):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            return Outcome(wrap_error(q, "kamu-term's answer could not be read"))
+        notes = []
+        if skipped:
+            notes.append("Not brought back:\n" + "\n".join(f"  {x}" for x in skipped))
+        if more:
+            notes.append(f"{more} more changes are left for another change set.")
+        if not changes:
+            text = "The workspace has no changes to bring back." + ("\n" + "\n".join(notes) if notes else "")
+            return Outcome(wrap_result(q, text, untrusted=True, limit=self.cfg.gateway.tool_result_max_chars))
+        change_args = {"changes": changes}
+        check = await self._check_changes(files_spec, change_args)
+        if not check.ok:
+            return Outcome(wrap_error(q, f"the workspace's changes can't go back as they are: {check.text}"))
+        summary = "\n\n".join([check.text, *notes])
+        approval_id, text = self._request_approval(conn, msg, files_spec, change_args, tainted, summary=summary)
+        if notes:
+            text += "\n" + wrap_result(q, "\n".join(notes), untrusted=True, limit=2000)
+        if approval_id is None or self.cfg.gateway.approval_wait <= 0:
+            return Outcome(text)
+        return await self._await_decision(approval_id, files_spec, text)
 
     async def _check_changes(self, spec: ToolSpec, args: dict[str, Any]) -> ToolResult:
         provider = self.registry.providers.get(spec.server)
@@ -1091,7 +1146,8 @@ class Gateway:
         rule = self.policy.rule(spec.qualified)
         egress = bool(rule and rule.egress)
         t0 = time.monotonic()
-        task = asyncio.create_task(provider.call(spec.name, args, self.cfg.gateway.tool_timeout))
+        timeout = getattr(provider, "call_timeout", None) or self.cfg.gateway.tool_timeout
+        task = asyncio.create_task(provider.call(spec.name, args, timeout))
         self.tool_tasks.add(task)
         try:
             result = await task
@@ -1264,6 +1320,9 @@ class Gateway:
             pass
         elif escalated:
             summary = f"Send to the internet with {spec.qualified}: {escalated}"
+        elif spec.qualified == "term.run":
+            where = str(args.get("project") or ".")
+            summary = f"Run in the sandbox ({where}): {str(args.get('command') or '')[:2000]}"
         elif spec.qualified == "kamu.remember":
             summary = remember_summary(args)
         elif spec.qualified == "kamu.recall_private":

@@ -43,8 +43,8 @@ class Change(BaseModel):
     """One change in a change set."""
 
     model_config = ConfigDict(extra="forbid")
-    op: Literal["create", "edit", "move", "mkdir", "delete"] = Field(
-        description="create a new file, edit one, move or rename, make a folder, or delete (to the trash)"
+    op: Literal["create", "edit", "replace", "move", "mkdir", "delete"] = Field(
+        description="create a new file, edit one, replace one whole, move or rename, make a folder, or delete"
     )
     path: str = Field(max_length=MAX_PATH, description="The file or folder, inside the shared folder")
     content: str | None = Field(None, description="create: the whole file's text")
@@ -53,6 +53,9 @@ class Change(BaseModel):
     )
     new_text: str | None = Field(None, description="edit: the text that replaces old_text")
     to: str | None = Field(None, max_length=MAX_PATH, description="move: the new path")
+    base_sha256: str | None = Field(
+        None, description="replace (required) and delete (optional): the SHA-256 the file must still have"
+    )
 
 
 CHANGES_DOC = (

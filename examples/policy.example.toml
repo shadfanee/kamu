@@ -84,6 +84,21 @@ tier = "read"
 [tools."files.apply_changes"]
 tier = "act"
 
+# kamu-term, when [term] is enabled. Every command is act: you approve each.
+# propose_changes turns the workspace's changes into a files.apply_changes
+# approval; status and reset touch only the workspace.
+[tools."term.run"]
+tier = "act"
+
+[tools."term.status"]
+tier = "read"
+
+[tools."term.reset"]
+tier = "read"
+
+[tools."term.propose_changes"]
+tier = "read"
+
 [tools."kamu.draft_reply"]
 tier = "draft"
 
@@ -110,4 +125,8 @@ default = [
   "files.search",
   "files.info",
   "files.apply_changes",
+  "term.run",
+  "term.status",
+  "term.reset",
+  "term.propose_changes",
 ]

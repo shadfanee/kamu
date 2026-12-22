@@ -136,6 +136,7 @@ def _context(cfg: KamuConfig) -> dict[str, object]:
         "web_dns4": [a for a in cfg.web.dns_servers if ":" not in a],
         "web_dns6": [a for a in cfg.web.dns_servers if ":" in a],
         "files": cfg.files if cfg.files.enabled else None,
+        "term": cfg.term if cfg.term.enabled else None,
     }
 
 
@@ -209,6 +210,19 @@ def render_bundle(cfg: KamuConfig, template_dir: str | None = None) -> list[Rend
         )
         out.append(
             RenderedFile(_unit_dir(cfg, s.files_unit), r("files.service.j2"), 0o644, "systemd", restart=(s.files_unit,))
+        )
+    if cfg.term.enabled:
+        out.append(
+            RenderedFile(
+                _unit_dir(cfg, s.term_socket_unit),
+                r("term.socket.j2"),
+                0o644,
+                "systemd",
+                restart=(s.term_socket_unit, s.term_unit),
+            )
+        )
+        out.append(
+            RenderedFile(_unit_dir(cfg, s.term_unit), r("term.service.j2"), 0o644, "systemd", restart=(s.term_unit,))
         )
     if cfg.firewall.enabled:
         out.append(RenderedFile(p.nftables_file, r("nftables.nft.j2"), 0o644, "nftables", reload=(s.firewall_unit,)))

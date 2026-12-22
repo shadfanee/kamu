@@ -1,6 +1,6 @@
 [project]
 name = "kamu"
-version = "0.8.0"
+version = "0.9.0"
 description = "A small, strict agent harness for local models and MCP tools"
 authors = [
     { name = "shadfanee", email = "63673075+shadfanee@users.noreply.github.com" }
@@ -44,6 +44,7 @@ kamu-fake-model = "kamu.fakes.fake_model:main"
 kamu-fake-mcp = "kamu.fakes.fake_mcp:main"
 kamu-web = "kamu.web.server:main"
 kamu-files = "kamu.files.server:main"
+kamu-term = "kamu.term.server:main"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

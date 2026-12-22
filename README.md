@@ -36,6 +36,10 @@ by the prompt.
   network, and changes it only in change sets you approve with the diff in
   front of you; the gateway can't read it, links are never followed, and the
   contents count as untrusted ([docs/files.md](docs/files.md)).
+* **A sandboxed terminal**: optional commands (tests, builds) in a systemd
+  sandbox with no network, on a scratch copy of a project. You approve every
+  command, and changes come back only as a change set you approve
+  ([docs/term.md](docs/term.md)).
 * **Time and location**: built-in tools for the current time and your
   (operator-set) location, and today's date in the prompt.
 * **Memory you approve**: short notes about you, kept across conversations:
@@ -69,6 +73,7 @@ flowchart LR
   pol -- MCP --> mcp1[MCP servers]
   pol -- MCP, unix socket --> web[kamu-web - user web] --> inet((Internet))
   pol -- MCP, unix socket --> files[kamu-files - user files, no network] --> share[(Shared folder)]
+  pol -- MCP, unix socket --> term[kamu-term - user term, sandbox, no network] -. read-only copy .-> share
   appr -. reads .-> reg[(Device registry - root-owned)]
   helper[kamu-helper - root, fixed verbs] -. systemd, nftables .-> swap
   chat -- admin.sock --> helper
@@ -116,8 +121,9 @@ http://127.0.0.1:8000/v1 --backend openai`.
 | `kamu-ctl` (helper parts) | members of the admin group | `services`, `restart`, `journal`, `users`, `firewall reload`, `config apply`, `policy apply` |
 | `kamu-web` | systemd, as the web user, socket activated | web search and page fetch for the gateway (optional, [docs/web.md](docs/web.md)) |
 | `kamu-files` | systemd, as the files user, socket activated | the shared folder for the gateway: reads, and approved change sets (optional, [docs/files.md](docs/files.md)) |
+| `kamu-term` | systemd, as the term user, socket activated | sandboxed commands on scratch copies of the shared folder (optional, [docs/term.md](docs/term.md)) |
 | `kamu-helper` | systemd, as root, socket activated | the fixed verbs above; see [docs/security.md](docs/security.md#the-helper) |
-| `kamu-dev` | anyone | fake model and MCP server, a shared folder, plus a gateway in a temp folder |
+| `kamu-dev` | anyone | fake model and MCP server, a shared folder, plus a gateway in a temp folder (`--term` adds an unsandboxed terminal) |
 
 ## Configuration
 

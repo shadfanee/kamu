@@ -88,6 +88,11 @@ Limits live in code and in the operating system, never in the prompt.
   ([files.md](files.md)). With `files.write`, every change set is an Act
   approval showing its diff; read it, since code Kamu writes is code you
   will run.
+* **The terminal sandbox shares the kernel.** kamu-term's commands run with
+  no network, no homes, a read-only system and your folder read-only, as
+  their own user with no privileges, and you approve each one. A kernel
+  exploit could still escape a systemd sandbox; a VM is the upgrade for
+  truly untrusted code ([term.md](term.md)).
 * **Summaries are model-written.** Auto-compact replaces old turns with a
   summary the model writes, with no tools. It can lose or garble details, and
   an injected instruction can survive in it in the model's own words. So a

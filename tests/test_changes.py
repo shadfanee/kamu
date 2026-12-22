@@ -387,3 +387,25 @@ def test_unit_is_read_only_without_write() -> None:
     ro, rw = unit(False), unit(True)
     assert "ReadOnlyPaths=/srv/kamu-share" in ro and "UMask=0077" in ro and "--write" not in ro
     assert "ReadWritePaths=/srv/kamu-share" in rw and "UMask=0007" in rw and " --write " in rw
+
+
+def test_replace_and_guarded_delete(sets: ChangeSets, root: Path) -> None:
+    import hashlib
+
+    app = (root / "proj" / "app.py").read_bytes()
+    sha = hashlib.sha256(app).hexdigest()
+    out = sets.check([{"op": "replace", "path": "proj/app.py", "content": "print(2)\n", "base_sha256": sha}])
+    assert "edit proj/app.py" in out and "+print(2)" in out
+    with pytest.raises(ShareError, match="base_sha256 must be"):
+        sets.check([{"op": "replace", "path": "proj/app.py", "content": "x"}])
+    with pytest.raises(ShareError, match="changed in the shared folder"):
+        sets.check([{"op": "replace", "path": "proj/app.py", "content": "x", "base_sha256": "0" * 64}])
+    with pytest.raises(ShareError, match="changed in the shared folder"):
+        sets.check([{"op": "delete", "path": "proj/app.py", "base_sha256": "0" * 64}])
+    with pytest.raises(ShareError, match="only for files"):
+        sets.check([{"op": "delete", "path": "proj", "base_sha256": sha}])
+    sets.apply([{"op": "replace", "path": "proj/app.py", "content": "print(2)\n", "base_sha256": sha}])
+    assert (root / "proj" / "app.py").read_text() == "print(2)\n"
+    new_sha = hashlib.sha256(b"print(2)\n").hexdigest()
+    sets.apply([{"op": "delete", "path": "proj/app.py", "base_sha256": new_sha}])
+    assert not (root / "proj" / "app.py").exists()

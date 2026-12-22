@@ -29,6 +29,8 @@ class McpProvider:
         self.cfg = cfg
         self.name = cfg.name
         self.untrusted = cfg.untrusted
+        # Overrides gateway.tool_timeout for this server's calls (None: use it).
+        self.call_timeout = cfg.call_timeout
         self._token = token
 
     def _client(self) -> tuple[Client, AbstractAsyncContextManager[Any] | None]:

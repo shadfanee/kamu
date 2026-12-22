@@ -16,6 +16,10 @@ After={{ s.web_socket_unit }}
 Wants={{ s.files_socket_unit }}
 After={{ s.files_socket_unit }}
 {% endif %}
+{% if term %}
+Wants={{ s.term_socket_unit }}
+After={{ s.term_socket_unit }}
+{% endif %}
 
 [Service]
 Type=simple

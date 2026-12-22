@@ -114,7 +114,7 @@ path = "/run/kamu/cli.sock"
 # Conversation turns older than this are deleted (default 7).
 max_age_days = 7
 # Token budget for stored context. 0 = model.context_window - reserve_tokens.
-max_tokens = 0
+max_tokens = 24576
 # Room kept free for the system prompt, tools and the reply (default 8192).
 reserve_tokens = 8192
 # Hard cap on stored turns per conversation (default 200).
@@ -225,6 +225,31 @@ trash_days = 30
 # The gateway's time limit for one call to kamu-files (default 30).
 timeout = 30
 
+[term]
+# kamu-term: commands in a sandbox, as the tools "term.run" (always Act tier:
+# you approve every command), "term.status", "term.reset" and
+# "term.propose_changes". Commands run as their own user with no network, no
+# homes and a read-only system, on a scratch copy of a project from the shared
+# folder; their changes come back only as a change set you approve. Needs
+# [files] (with write = true to bring changes back). See docs/term.md.
+# Default: false.
+enabled = true
+# Its system user; your deployment scripts create it and add it to the share
+# group (default "term").
+user = "term"
+socket = "/run/kamu-term/term.sock"
+shell = "/bin/bash"
+# Seconds per command: the default, and the most the model may ask for. Keep
+# command_timeout_max + 30 below gateway.request_timeout.
+command_timeout = 120
+command_timeout_max = 240
+# Output passed to the model per command (its start and end).
+output_max_chars = 12000
+# The largest project the workspace copies, and CPU for the whole sandbox
+# (100% is one core). Memory and process limits are in [units.term].
+max_copy_bytes = 2000000000
+cpu_quota = "400%"
+
 [model]
 # "llama-swap" (reports asleep/waking/ready and can unload) or "openai"
 # (any OpenAI-compatible endpoint: llama-server, Ollama, vLLM, LM Studio).
@@ -234,7 +259,7 @@ id = "local-model"
 # Defaults to http://<network.llama_swap_listen> for the llama-swap backend.
 # base_url = "http://127.0.0.1:5790"
 # Context window the model server is started with.
-context_window = 32768
+context_window = 65536
 # Credential name holding an API key, for endpoints that need one. Optional.
 # api_key_credential = "model-api-key"
 # Extra fields sent in every chat request. Optional.

@@ -400,6 +400,36 @@ class Files(_Model):
         return v
 
 
+class Term(_Model):
+    """kamu-term: commands in a sandbox, on scratch copies of the shared folder (docs/term.md).
+
+    It runs as its own user under a systemd sandbox: no network, no homes, a
+    read-only system, the shared folder read-only, and limits on memory, CPU
+    and processes. Every command needs the user's approval. Changes come back
+    only as change sets the user approves (needs [files] with write).
+    """
+
+    enabled: bool = False
+    user: Name = "term"
+    socket: SafePath = "/run/kamu-term/term.sock"
+    shell: SafePath = "/bin/bash"
+    # Seconds a command may run: the default, and the most the model may ask for.
+    command_timeout: Annotated[int, Field(ge=1, le=3600)] = 120
+    command_timeout_max: Annotated[int, Field(ge=1, le=3600)] = 600
+    # Output passed to the model per command (its start and end).
+    output_max_chars: Annotated[int, Field(ge=1000, le=200_000)] = 12_000
+    # The largest project the workspace copies.
+    max_copy_bytes: Annotated[int, Field(ge=1_000_000, le=1_000_000_000_000)] = 2_000_000_000
+    # CPU for the whole sandbox, as systemd's CPUQuota (100% is one core).
+    cpu_quota: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,4}%$")] = "400%"
+
+    @model_validator(mode="after")
+    def _timeouts(self) -> Term:
+        if self.command_timeout > self.command_timeout_max:
+            raise ValueError("term.command_timeout must not be larger than term.command_timeout_max")
+        return self
+
+
 class Context(_Model):
     max_age_days: Annotated[int, Field(ge=0, le=365)] = 7
     # 0 means: derive from model.context_window minus reserve_tokens.
@@ -544,6 +574,8 @@ class McpServer(_Model):
     command: tuple[str, ...] = ()
     bearer_credential: CredName | None = None
     timeout: Annotated[float, Field(gt=0, le=600)] = 20
+    # How long one tool call may take, instead of gateway.tool_timeout (e.g. kamu-term's commands).
+    call_timeout: Annotated[float, Field(gt=0, le=7200)] | None = None
     # Output from this server is untrusted data unless explicitly marked trusted.
     untrusted: bool = True
     # Report this server's health in status under this key, using status_tool.
@@ -614,6 +646,8 @@ class Services(_Model):
     web_socket_unit: UnitName = "kamu-web.socket"
     files_unit: UnitName = "kamu-files.service"
     files_socket_unit: UnitName = "kamu-files.socket"
+    term_unit: UnitName = "kamu-term.service"
+    term_socket_unit: UnitName = "kamu-term.socket"
     # Extra units to show in the panel (e.g. a companion app's API service).
     watch: tuple[UnitName, ...] = ()
     containers: tuple[Container, ...] = ()
@@ -625,7 +659,15 @@ class Services(_Model):
 
     @model_validator(mode="after")
     def _subsets(self) -> Services:
-        own = {self.gateway_unit, self.model_unit, self.firewall_unit, self.web_unit, self.files_unit, *self.watch}
+        own = {
+            self.gateway_unit,
+            self.model_unit,
+            self.firewall_unit,
+            self.web_unit,
+            self.files_unit,
+            self.term_unit,
+            *self.watch,
+        }
         for u in self.restartable:
             if u not in own:
                 raise ValueError(f"services.restartable: {u} is not one of kamu's units or services.watch")
@@ -693,6 +735,7 @@ class Units(_Model):
     helper: UnitLimits = UnitLimits(memory_max="256M", tasks_max=64)
     web: UnitLimits = UnitLimits(memory_max="512M", tasks_max=64)
     files: UnitLimits = UnitLimits(memory_max="512M", tasks_max=32)
+    term: UnitLimits = UnitLimits(memory_max="4G", tasks_max=512)
 
 
 class Helper(_Model):
@@ -716,6 +759,7 @@ class KamuConfig(_Model):
     memory: Memory = Memory()
     web: Web = Web()
     files: Files = Files()
+    term: Term = Term()
     model: ModelCfg = ModelCfg()
     mcp: tuple[McpServer, ...] = ()
     services: Services = Services()
@@ -732,6 +776,8 @@ class KamuConfig(_Model):
             raise ValueError("'kamu' is reserved for built-in tools")
         if self.web.enabled and "web" in names:
             raise ValueError("'web' is the name of kamu-web's tools while [web] is enabled; rename the mcp server")
+        if self.term.enabled and "term" in names:
+            raise ValueError("'term' is the name of kamu-term's tools while [term] is enabled; rename the mcp server")
         if self.files.enabled and "files" in names:
             raise ValueError("'files' is the name of kamu-files' tools while [files] is enabled; rename the mcp server")
         keys = [m.status_key for m in self.mcp if m.status_key]
@@ -752,9 +798,10 @@ class KamuConfig(_Model):
             self.helper.app_socket,
             self.web.socket,
             self.files.socket,
+            self.term.socket,
         }
-        if len(sockets) != 6:
-            raise ValueError("gateway, cli, helper, web and files socket paths must all be different")
+        if len(sockets) != 7:
+            raise ValueError("gateway, cli, helper, web, files and term socket paths must all be different")
         if self.web.enabled:
             u = self.users
             if self.web.user in (u.model, u.gateway, u.operator):
@@ -772,6 +819,13 @@ class KamuConfig(_Model):
             for own in (p.config_dir, p.state_dir, p.model_state_dir, p.kamu_bin_dir, p.credstore):
                 if own == self.files.root or own.startswith(self.files.root + "/"):
                     raise ValueError(f"files.root must not contain kamu's own {own}")
+        if self.term.enabled:
+            if not self.files.enabled:
+                raise ValueError("[term] works on the shared folder: enable [files] too")
+            u = self.users
+            others = {u.model, u.gateway, u.operator, self.files.user, self.web.user if self.web.enabled else None}
+            if self.term.user in others:
+                raise ValueError("term.user must be its own user, not the model, gateway, operator, web or files user")
         return self
 
     def _check_ports(self) -> None:
@@ -845,9 +899,24 @@ class KamuConfig(_Model):
         )
 
     @property
+    def term_mcp(self) -> McpServer | None:
+        """kamu-term as an MCP server for the gateway, when [term] is enabled."""
+        if not self.term.enabled:
+            return None
+        return McpServer(
+            name="term",
+            transport="http",
+            url="http://localhost/mcp",
+            uds=self.term.socket,
+            timeout=min(600, self.term.command_timeout_max + 30),
+            call_timeout=self.term.command_timeout_max + 30,
+            untrusted=True,
+        )
+
+    @property
     def mcp_servers(self) -> tuple[McpServer, ...]:
-        """Every MCP server the gateway talks to: [[mcp]] plus kamu-web and kamu-files."""
-        own = tuple(x for x in (self.web_mcp, self.files_mcp) if x is not None)
+        """Every MCP server the gateway talks to: [[mcp]] plus kamu-web, kamu-files and kamu-term."""
+        own = tuple(x for x in (self.web_mcp, self.files_mcp, self.term_mcp) if x is not None)
         return (*self.mcp, *own)
 
     @property
@@ -882,4 +951,6 @@ class KamuConfig(_Model):
             units += [s.web_socket_unit, s.web_unit]
         if self.files.enabled:
             units += [s.files_socket_unit, s.files_unit]
+        if self.term.enabled:
+            units += [s.term_socket_unit, s.term_unit]
         return tuple(units)
