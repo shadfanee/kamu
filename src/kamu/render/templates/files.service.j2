@@ -1,0 +1,70 @@
+# {{ header }}
+# kamu {{ version }}
+[Unit]
+Description=Kamu shared folder ({{ files.root }}, read-only; no network)
+Requires={{ s.files_socket_unit }}
+After={{ s.files_socket_unit }}
+
+[Service]
+Type=simple
+User={{ files.user }}
+Group={{ files.user }}
+# Its only access to the folder: the share group.
+SupplementaryGroups={{ files.group }}
+ExecStart={{ p.kamu_bin_dir }}/kamu-files --root {{ files.root }} --read-max-bytes {{ files.read_max_bytes }} --read-max-chars {{ files.read_max_chars }} --list-max-entries {{ files.list_max_entries }} --search-max-results {{ files.search_max_results }} --search-max-files {{ files.search_max_files }}
+Sockets={{ s.files_socket_unit }}
+Restart=on-failure
+RestartSec=3
+
+# The whole system is read-only, the folder included (kamu-files only reads).
+ProtectSystem=strict
+ReadOnlyPaths={{ files.root }}
+# Nothing of kamu's or yours: no homes, config, state, sockets, mail or model files.
+ProtectHome=yes
+InaccessiblePaths=-{{ p.config_dir }} -{{ p.state_dir }} -{{ gateway.socket.rsplit('/', 1)[0] }} -{{ helper.admin_socket.rsplit('/', 1)[0] }} -{{ p.model_state_dir }} -{{ p.device_registry.rsplit('/', 1)[0] }} -{{ p.credstore }}{% if web %} -{{ web.socket.rsplit('/', 1)[0] }}{% endif %}
+
+
+# No network at all: only the Unix socket systemd passes in.
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+SocketBindDeny=any
+
+# Hardening.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+{% if units.files.memory_max %}
+MemoryMax={{ units.files.memory_max }}
+{% endif %}
+{% if units.files.memory_high %}
+MemoryHigh={{ units.files.memory_high }}
+{% endif %}
+{% if units.files.tasks_max %}
+TasksMax={{ units.files.tasks_max }}
+{% endif %}
+
+[Install]
+WantedBy=multi-user.target

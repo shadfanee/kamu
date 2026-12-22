@@ -4,6 +4,7 @@
 #
 # Restricts which local users may open new TCP connections to these ports,
 # and (with [web] enabled) where the web tools' user may connect at all.
+# The shared folder's user ([files]) may not connect anywhere.
 # The rules run in the output hook before NAT (priority -150), so they match
 # the address the client asked for and also cover container addresses that a
 # published port forwards to. They apply to connections from this machine to
@@ -30,6 +31,11 @@ table inet {{ cfg.firewall.table }} {
 		meta skuid "{{ web.user }}" ip6 daddr { ::/127, ::ffff:0:0/96, 64:ff9b::/96, 2002::/16, fc00::/7, fe80::/10, fec0::/10, ff00::/8 } counter reject
 		meta skuid "{{ web.user }}" tcp dport { 80, 443 } accept
 		meta skuid "{{ web.user }}" counter reject
+{% endif %}
+{% if files %}
+
+		# kamu-files ({{ files.user }}): no network at all (its unit has none either).
+		meta skuid "{{ files.user }}" counter reject
 {% endif %}
 {% for r in fw_rules %}
 

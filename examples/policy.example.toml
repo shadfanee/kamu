@@ -65,6 +65,21 @@ tier = "read"
 egress = true
 url_argument = "url"
 
+# kamu-files, when [files] is enabled in kamu.toml. Its output is untrusted.
+# Add private = true if you keep personal documents there, so web calls ask
+# first after a conversation reads them.
+[tools."files.list"]
+tier = "read"
+
+[tools."files.read"]
+tier = "read"
+
+[tools."files.search"]
+tier = "read"
+
+[tools."files.info"]
+tier = "read"
+
 [tools."kamu.draft_reply"]
 tier = "draft"
 
@@ -86,4 +101,8 @@ default = [
   "kamu.recall_private",
   "web.search",
   "web.fetch",
+  "files.list",
+  "files.read",
+  "files.search",
+  "files.info",
 ]

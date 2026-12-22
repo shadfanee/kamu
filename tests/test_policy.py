@@ -66,9 +66,9 @@ def test_policy_file_error(tmp_path: Path) -> None:
 
 def test_policy_names_unknown_server() -> None:
     cfg = load_config(EXAMPLES / "kamu.example.toml")
-    p = Policy.model_validate({"tools": {"files.read": {"tier": "read"}, "files.write": {"tier": "never"}}})
+    p = Policy.model_validate({"tools": {"notes.read": {"tier": "read"}, "notes.write": {"tier": "never"}}})
     problems = check_policy_against_config(cfg, p)
-    assert problems == ["policy tool 'files.read': no MCP server named 'files' in kamu.toml"]
+    assert problems == ["policy tool 'notes.read': no MCP server named 'notes' in kamu.toml"]
 
 
 def test_model_names_roundtrip() -> None:

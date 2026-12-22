@@ -5,6 +5,26 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
+### Added
+- The shared folder (`[files]`, `docs/files.md`): `kamu-files`, an MCP server for a folder you
+  and Kamu share, with `files.list`, `files.read` (long files in parts), `files.search` and
+  `files.info`. Read-only for now.
+  - It runs as its own user (`files.user`), reaching the folder only through the share group
+    (`files.group`), behind a Unix socket only the gateway can open. Its unit has no network,
+    no homes and a read-only system; the firewall rejects the user's connections; the gateway's
+    unit makes the folder inaccessible.
+  - Paths are opened component by component with `O_NOFOLLOW`: no `..`, absolute paths or
+    links, including links swapped in during a call. Only regular UTF-8 text files are read.
+  - Output is untrusted. `files.root` can't be in system folders, homes or kamu's own paths.
+- `kamu-dev` serves a shared folder (`<dir>/share`); `--no-files` turns it off.
+
+### Changed
+- `config-apply` through the helper refuses changes to `files.enabled`, `user`, `group`, `root`
+  and `socket`.
+- `kamu-dev` uses smaller tool limits so one turn fits its 32k window.
+
 ## [0.6.0] - 2026-12-22
 
 ### Added

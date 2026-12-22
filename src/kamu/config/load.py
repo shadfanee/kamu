@@ -114,6 +114,8 @@ def check_policy_against_config(cfg: KamuConfig, policy: Policy) -> list[str]:
             )
         if server == "web" and cfg.web.enabled and rule.tier is not Tier.NEVER and not rule.egress:
             problems.append(f"policy tool {name!r}: kamu-web tools reach the internet; mark them egress = true")
+        if server == "files" and cfg.files.enabled and rule.tier not in (Tier.READ, Tier.NEVER):
+            problems.append(f"policy tool {name!r}: kamu-files tools only read for now; make them read or never")
     if any(r.egress and r.tier is not Tier.NEVER for r in policy.tools.values()) and not any(
         r.private for r in policy.tools.values()
     ):

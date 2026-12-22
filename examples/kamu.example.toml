@@ -188,6 +188,31 @@ timeout = 30
 # DNS servers kamu-web may query, port 53 only (default: systemd-resolved's stub).
 dns_servers = ["127.0.0.53"]
 
+[files]
+# kamu-files: a folder you share with Kamu, as the tools "files.list",
+# "files.read", "files.search" and "files.info" (read-only for now). It runs as
+# its own user, whose only access to the folder is the share group, behind a
+# Unix socket only the gateway can open, with no network. The gateway can't
+# read the folder itself. Everything in it is untrusted data. See
+# docs/files.md. Default: false.
+enabled = true
+# Its system user and the folder's group; your deployment scripts create them
+# and add you to the group (defaults "files" and "kamu-share").
+user = "files"
+group = "kamu-share"
+# The folder. Not under /home, /etc, /usr, /var/lib, /opt or /run.
+root = "/srv/kamu-share"
+socket = "/run/kamu-files/files.sock"
+# Largest file read (bytes), text passed to the model per read (longer files
+# are read in parts), and listing and search limits.
+read_max_bytes = 1000000
+read_max_chars = 10000
+list_max_entries = 500
+search_max_results = 50
+search_max_files = 5000
+# The gateway's time limit for one call to kamu-files (default 30).
+timeout = 30
+
 [model]
 # "llama-swap" (reports asleep/waking/ready and can unload) or "openai"
 # (any OpenAI-compatible endpoint: llama-server, Ollama, vLLM, LM Studio).

@@ -11,8 +11,9 @@ app socket (members of users.app_group, every change signed by a paired device):
 
 It never runs a shell, never takes a path or a command from a request, and
 renders generated files itself from root-owned templates. config-apply
-refuses changes to [paths], [users], [services], [helper], web access and the model
-unit's device list: those decide where root writes and what runs as whom,
+refuses changes to [paths], [users], [services], [helper], web access, the
+shared folder and the model unit's device list: those decide where root
+writes and what runs as whom,
 so they change only through the installer, run with sudo.
 """
 
@@ -50,6 +51,8 @@ MAX_CONFIG_BYTES = 256 * 1024
 NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 LOCKED_SECTIONS = ("paths", "users", "services", "helper")
 WEB_LOCKED = ("enabled", "user", "socket", "dns_servers", "search_provider", "search_credential")
+# Which folder kamu-files serves, as which user and group, and where it listens.
+FILES_LOCKED = ("enabled", "user", "group", "root", "socket")
 
 
 class HelperError(Exception):
@@ -90,6 +93,9 @@ def locked_changes(cur: KamuConfig, new: KamuConfig) -> list[str]:
     for key in WEB_LOCKED:
         if a["web"][key] != b["web"][key]:
             out.append(f"web.{key} can't be changed here (use the installer)")
+    for key in FILES_LOCKED:
+        if a["files"][key] != b["files"][key]:
+            out.append(f"files.{key} can't be changed here (use the installer)")
     return out
 
 

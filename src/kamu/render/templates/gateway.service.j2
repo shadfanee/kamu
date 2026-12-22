@@ -12,6 +12,10 @@ Wants={{ s.cli_socket_unit }}
 Wants={{ s.web_socket_unit }}
 After={{ s.web_socket_unit }}
 {% endif %}
+{% if files %}
+Wants={{ s.files_socket_unit }}
+After={{ s.files_socket_unit }}
+{% endif %}
 
 [Service]
 Type=simple
@@ -27,6 +31,10 @@ StateDirectoryMode=0700
 {% for c in credentials %}
 LoadCredentialEncrypted={{ c }}:{{ p.credstore }}/{{ c }}
 {% endfor %}
+{% if files %}
+# The shared folder is kamu-files' alone; the gateway only reaches it through that service.
+InaccessiblePaths=-{{ files.root }}
+{% endif %}
 InaccessiblePaths=-{{ helper.admin_socket.rsplit('/', 1)[0] }}
 {% if cfg.model.server %}
 InaccessiblePaths=-{{ p.model_state_dir }}
