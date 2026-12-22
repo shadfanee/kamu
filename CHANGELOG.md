@@ -5,6 +5,23 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
+### Added
+- Memory: short notes about the user, kept across conversations (`docs/memory.md`). The
+  model proposes a note with the built-in `kamu.remember`, which the gateway runs only at
+  Act tier, so the user approves every note. Notes are folded to one line. Normal notes go
+  into every system prompt (up to `memory.prompt_chars`, newest first). Private notes stay
+  out of the prompt and are reached with `kamu.memory_search`; a result holding one marks
+  the conversation private, so web calls ask first.
+- `/memory` in kamu-chat and `kamu-ctl memory`: list, add (`--private`), forget, and make
+  notes private or public. A new CLI-socket-only `memory` request and `memories` reply.
+- `[memory]`: `max_items`, `max_chars`, `prompt_chars`.
+- `kamu-ctl config check` flags a policy that puts `kamu.remember` below Act tier.
+
+### Changed
+- The state database gains a `memories` table (created on start; nothing to migrate).
+
 ## [0.3.0] - 2026-12-21
 
 ### Added

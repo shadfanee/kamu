@@ -120,6 +120,15 @@ reserve_tokens = 8192
 # Hard cap on stored turns per conversation (default 200).
 max_turns = 200
 
+[memory]
+# Notes Kamu keeps about you across conversations (docs/memory.md). You
+# approve each note the model proposes, or manage them with /memory in
+# kamu-chat or kamu-ctl memory. Non-private notes go into every system prompt.
+# max_items = 200
+# max_chars = 500
+# Characters of notes in the prompt, newest first; 0 = look them up only.
+# prompt_chars = 2000
+
 [locale]
 # For kamu.current_time, kamu.location and the date line in the system prompt.
 # IANA time zone. Default: the machine's time zone.

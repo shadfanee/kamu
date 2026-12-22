@@ -43,7 +43,11 @@ Limits live in code and in the operating system, never in the prompt.
    TCP connections to the model server and to configured services (for
    example a mail MCP server), matched by socket owner (`meta skuid`) before
    NAT, so container port forwards are covered too.
-7. **An append-only audit log** with a hash chain. Every request, tool call,
+7. **Memory you approve.** The model can only propose a note
+   (`kamu.remember`, forced to Act tier); notes are folded to one line, and
+   private ones reach the model only through a search that marks the
+   conversation private ([memory.md](memory.md)).
+8. **An append-only audit log** with a hash chain. Every request, tool call,
    decision and outcome is recorded (event types, tool names, tiers,
    argument hashes, timings; no content unless `gateway.log_content` is on).
 
@@ -71,6 +75,9 @@ Limits live in code and in the operating system, never in the prompt.
   approval ([web.md](web.md)). Clients must not load images or links in
   replies automatically.
 * **Draft text is model output.** Read it before you send it anywhere.
+* **Approved notes are trusted.** A note you approve goes into every future
+  prompt. Read a proposed note before approving it, especially when the card
+  says the conversation read an email or a web page.
 * **The firewall guards local users only.** Rules match connections from this
   machine. They don't replace binding services to loopback.
 * **The model server has tools of its own.** Recent llama-server builds can run

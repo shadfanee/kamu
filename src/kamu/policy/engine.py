@@ -9,6 +9,9 @@ A Read-tier egress tool runs freely only while the conversation holds no
 private data, and (with ``url_argument``) only for a URL the user typed or an
 earlier egress result contained. Otherwise it needs approval like an Act tool,
 so the model can never quietly carry mail into a search query or a URL.
+
+Memory: ``kamu.remember`` runs only at Act tier, whatever the policy says,
+so every note the model proposes is approved by the user before it is kept.
 """
 
 from __future__ import annotations
@@ -44,6 +47,9 @@ class Decision:
 
 
 MAX_ARG_BYTES = 64_000
+
+# Built-in tools that change what Kamu keeps: refused unless the policy makes them Act.
+ACT_ONLY = frozenset({"kamu.remember"})
 
 
 def parse_arguments(raw: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -96,6 +102,8 @@ def decide(
     err = validate_arguments(spec, args)
     if err:
         return Decision(Verdict.REFUSE, err, tier)
+    if qualified in ACT_ONLY and tier is not Tier.ACT:
+        return Decision(Verdict.REFUSE, f"{qualified} must be Act tier in the policy", tier)
     if tier is Tier.READ:
         why = _egress_escalation(policy, qualified, args, private, url_known)
         if why is not None:

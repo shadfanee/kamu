@@ -32,9 +32,10 @@ from kamu.policy.urls import extract_urls, extract_user_urls, url_hash
 from kamu.protocol import messages as m
 from kamu.protocol.canonical import action_hash
 from kamu.store.audit import AuditLog
+from kamu.store.memory import Memories, NoteError
 from kamu.store.state import StateStore, StoredApproval, estimate_tokens
 from kamu.tools.base import ToolResult, ToolSpec
-from kamu.tools.builtin import draft_summary, today_note
+from kamu.tools.builtin import draft_summary, remember_summary, today_note
 from kamu.tools.registry import Registry
 
 log = logging.getLogger("kamu.gateway")
@@ -100,6 +101,7 @@ class Gateway:
     clock: Callable[[], float] = time.time
     system_probe: Callable[[], dict[str, Any]] | None = None
     config_problems: list[str] = field(default_factory=list)
+    memory: Memories | None = None
 
     conns: set[Conn] = field(default_factory=set)
     inflight: dict[str, Inflight] = field(default_factory=dict)
@@ -221,6 +223,8 @@ class Gateway:
                     inf.task.cancel()
             case m.AuditRequest():
                 conn.send(m.Audit(events=self.audit.query(msg.since, msg.limit), head=self.audit.head))
+            case m.MemoryRequest():
+                self._memory_request(conn, msg)
 
     def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(coro)
@@ -559,10 +563,64 @@ class Gateway:
         return base_cost + estimate_tokens(sum(len(json.dumps(x, ensure_ascii=False)) for x in carried))
 
     def _system_prompt(self, offered: set[str]) -> str:
-        if not self.cfg.locale.date_in_prompt:
+        parts = [self.system_prompt.rstrip()]
+        if self.memory is not None and self.cfg.memory.prompt_chars > 0:
+            notes = self.memory.prompt_block("kamu.memory_search" in offered)
+            if notes:
+                parts.append(notes)
+        if self.cfg.locale.date_in_prompt:
+            parts.append(today_note(self.cfg.locale, self.clock, "kamu.current_time" in offered))
+        if len(parts) == 1:
             return self.system_prompt
-        note = today_note(self.cfg.locale, self.clock, "kamu.current_time" in offered)
-        return f"{self.system_prompt.rstrip()}\n\n{note}\n"
+        return "\n\n".join(parts) + "\n"
+
+    # ---- memory (CLI socket) -----------------------------------------------------------
+
+    def _memory_request(self, conn: Conn, msg: m.MemoryRequest) -> None:
+        assert conn.kind == "cli"
+        if self.memory is None:
+            conn.send(m.Error(code=m.ErrorCode.UNSUPPORTED, detail="memory is not available"))
+            return
+        changed: int | None = None
+        detail: str | None = None
+        try:
+            if msg.op == "add":
+                if not msg.text:
+                    raise NoteError("give the note's text")
+                row, new = self.memory.add(msg.text, private=msg.private, source="user")
+                changed = row.id
+                if new:
+                    self._audit_memory(conn, "add", row.id, private=row.private, chars=len(row.text))
+                else:
+                    detail = "already kept"
+            elif msg.op in ("forget", "private", "public"):
+                if msg.id is None:
+                    raise NoteError("give the note's number")
+                if msg.op == "forget":
+                    ok = self.memory.forget(msg.id)
+                else:
+                    ok = self.memory.set_private(msg.id, msg.op == "private")
+                if not ok:
+                    raise NoteError(f"there is no note {msg.id}")
+                changed = None if msg.op == "forget" else msg.id
+                self._audit_memory(conn, msg.op, msg.id)
+        except NoteError as e:
+            conn.send(m.Error(code=m.ErrorCode.BAD_REQUEST, detail=str(e)[:300]))
+            return
+        notes = [
+            m.MemoryNote(
+                id=r.id,
+                text=r.text,
+                private=r.private,
+                source="kamu" if r.source == "kamu" else "user",
+                created=int(r.created),
+            )
+            for r in self.memory.all()
+        ]
+        conn.send(m.Memories(op=msg.op, notes=notes, changed=changed, detail=detail))
+
+    def _audit_memory(self, conn: Conn, op: str, memory_id: int, **fields: Any) -> None:
+        self.audit.record("memory", detail=f"{op} note {memory_id}", socket=conn.kind, peer_uid=conn.peer_uid, **fields)
 
     def _remember_urls(self, conv: str | None, urls: list[str]) -> None:
         if conv is None or not urls:
@@ -737,7 +795,7 @@ class Gateway:
             rule.max_result_chars if rule and rule.max_result_chars else None
         ) or self.cfg.gateway.tool_result_max_chars
         if conv is not None and rule is not None and result.ok and result.text:
-            if rule.private and not self.state.is_private(conv):
+            if (rule.private or result.private) and not self.state.is_private(conv):
                 self.state.mark_private(conv)
                 self.audit.record("private", conversation_id=conv, tool=spec.qualified)
             if rule.egress:
@@ -818,7 +876,12 @@ class Gateway:
             )
         now = self.clock()
         expires = int(now) + self.cfg.gateway.approval_ttl
-        summary = f"Send to the internet with {spec.qualified}: {escalated}" if escalated else f"Run {spec.qualified}"
+        if escalated:
+            summary = f"Send to the internet with {spec.qualified}: {escalated}"
+        elif spec.qualified == "kamu.remember":
+            summary = remember_summary(args)
+        else:
+            summary = f"Run {spec.qualified}"
         self.state.add_approval(
             StoredApproval(
                 approval_id,

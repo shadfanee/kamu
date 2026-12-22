@@ -28,10 +28,19 @@ COMMANDS: tuple[tuple[str, str], ...] = (
     ("/help", "show commands and shortcuts"),
     ("/status", "model and tool status"),
     ("/approvals", "decide actions waiting for approval"),
+    ("/memory", "notes Kamu keeps about you (/memory help)"),
     ("/stop", "stop all tools now"),
     ("/new", "start a new conversation"),
     ("/clear", "clear the screen and start a new conversation"),
     ("/quit", "leave"),
+)
+
+MEMORY_HELP: tuple[tuple[str, str], ...] = (
+    ("/memory", "list the notes Kamu keeps about you"),
+    ("/memory add <text>", "keep a note (in every conversation's instructions)"),
+    ("/memory add --private <text>", "keep a private note (only looked up when needed)"),
+    ("/memory forget <n>", "delete note n"),
+    ("/memory private <n>", "make note n private (or: /memory public <n>)"),
 )
 
 NOTIFY_TEXT = {
@@ -127,6 +136,8 @@ class Chat:
                 self.finish()
             else:
                 self.ui.notice(f"error: {code}{detail}", "err")
+        elif t == "memories":
+            self.ui.lines(memory_rows(msg))
         elif t == "approval_request":
             if msg.get("conversation_id") != self.conversation:
                 return  # Act requests are broadcast to every client; show only this conversation's.
@@ -202,6 +213,13 @@ class Chat:
         )
         self.ui.notice("Approved: running it…" if decision == "approve" else "Denying…", "muted")
 
+    async def memory(self, args: str) -> None:
+        req = parse_memory_command(args)
+        if req is None:
+            self.ui.lines([("", f"{c:<30} {d}") for c, d in MEMORY_HELP])
+            return
+        await self.client.send({"type": "memory", **req})
+
     async def command(self, line: str, wait: bool = True) -> bool:
         """Handle one input line. False means quit."""
         if not line:
@@ -222,6 +240,8 @@ class Chat:
                 self.ui.notice("Nothing is waiting for approval in this conversation.")
             for req in list(self.mine.values()):
                 self.ui.approval(req)
+        elif line == "/memory" or line.startswith("/memory "):
+            await self.memory(line.removeprefix("/memory").strip())
         elif line in ("/new", "/clear"):
             self.conversation = "cli-" + uuid.uuid4().hex[:12]
             self.mine.clear()
@@ -231,6 +251,47 @@ class Chat:
         else:
             await self.send_message(line, wait=wait)
         return True
+
+
+def parse_memory_command(args: str) -> dict[str, Any] | None:
+    """``/memory`` arguments as a ``memory`` request, or None for help."""
+    op, _, rest = args.strip().partition(" ")
+    rest = rest.strip()
+    if op in ("", "list"):
+        return {"op": "list"}
+    if op == "add":
+        flag, _, after = rest.partition(" ")
+        private = flag == "--private"
+        text = after.strip() if private else rest
+        return {"op": "add", "text": text, "private": private} if text else None
+    if op in ("forget", "private", "public") and rest.isascii() and rest.isdigit() and int(rest) > 0:
+        return {"op": op, "id": int(rest)}
+    return None
+
+
+def memory_rows(msg: dict[str, Any]) -> list[tuple[str, str]]:
+    notes = [n for n in msg.get("notes") or [] if isinstance(n, dict)]
+    changed = msg.get("changed")
+    op = str(msg.get("op"))
+    rows: list[tuple[str, str]] = []
+    if op == "add" and changed is not None:
+        rows.append(("ok", f"Already kept as note {changed}." if msg.get("detail") else f"Kept as note {changed}."))
+    elif op == "forget":
+        rows.append(("ok", "Forgotten."))
+    elif op in ("private", "public") and changed is not None:
+        rows.append(("ok", f"Note {changed} is now {op}."))
+    if op != "list":
+        return rows
+    if not notes:
+        return [("muted", "Kamu keeps no notes about you yet. Add one with /memory add <text>.")]
+    for n in notes:
+        tags = [
+            t for t in ("private" if n.get("private") else "", "from Kamu" if n.get("source") == "kamu" else "") if t
+        ]
+        suffix = f"  ({', '.join(tags)})" if tags else ""
+        rows.append(("", f"{n.get('id'):>4}. {clean(str(n.get('text')))}{suffix}"))
+    rows.append(("muted", "Private notes stay out of the prompt; Kamu looks them up only when needed."))
+    return rows
 
 
 class PlainUI:

@@ -132,6 +132,18 @@ expired, and `action_hash` matches the stored action), except the device and
 signature, and records `device_id` `cli-uid-<uid>` in the audit log. Results
 are the same as for `approval_decision`.
 
+### `memory` (CLI socket only)
+
+```json
+{"type": "memory", "op": "add", "text": "Prefers short answers.", "private": false}
+```
+
+Lists or changes the notes Kamu keeps ([memory.md](memory.md)). `op` is
+`list`, `add` (`text`, optional `private`), or `forget`, `private` or
+`public` (`id`, the note's number). Answered with `memories`, or
+`error {code: "bad_request"}` with a `detail` for the user (no such note, too
+long, too many notes). On the main socket it gets `error {code: "forbidden"}`.
+
 ## Kamu → client
 
 ### `session` (CLI socket only)
@@ -323,6 +335,17 @@ grow; clients ignore what they don't know. Never contains secrets.
 
 `head` is the hash-chain head of the audit log.
 
+### `memories` (CLI socket only)
+
+```json
+{"type": "memories", "op": "add", "notes": [{"id": 1, "text": "Prefers short answers.", "private": false, "source": "user", "created": 1767225600}], "changed": 1}
+```
+
+Every note, oldest first, after a `memory` request. `source` is `user` (added
+with `memory`) or `kamu` (proposed with `kamu.remember` and approved).
+`changed` is the note the request added or changed; with `op` `add`,
+`detail: "already kept"` means an identical note existed.
+
 ## Message ordering
 
 For one `message_id`: zero or more `token` / `reasoning` / `approval_request`
@@ -338,7 +361,7 @@ to the main socket.
 | Message | Main socket | CLI socket |
 | --- | --- | --- |
 | `user_message`, `approval_decision`, `stop`, `status_request`, `model_load`, `model_unload`, `system_request`, `cancel` | yes | yes (but see below) |
-| `resume`, `audit_request` | `forbidden` | yes |
+| `resume`, `audit_request`, `memory` | `forbidden` | yes |
 | `local_approval` | `forbidden` | if `gateway.cli.approvals` is on, else `forbidden` |
 
 `approval_decision` is accepted on both sockets but only counts if its

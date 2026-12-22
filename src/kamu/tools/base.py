@@ -42,6 +42,9 @@ class ToolResult:
     text: str
     structured: Any = None
     error_code: str | None = None
+    # The result holds the user's private data even though the tool's policy
+    # rule isn't marked private (a private memory note). Built-in tools only.
+    private: bool = False
 
 
 @dataclass

@@ -42,6 +42,15 @@ tier = "read"
 [tools."kamu.location"]
 tier = "read"
 
+# Memory (docs/memory.md). remember must be act: you approve every note the
+# model proposes (the gateway refuses it at any other tier). memory_search can
+# return private notes; such a result marks the conversation private by itself.
+[tools."kamu.remember"]
+tier = "act"
+
+[tools."kamu.memory_search"]
+tier = "read"
+
 # kamu-web, when [web] is enabled in kamu.toml.
 [tools."web.search"]
 tier = "read"
@@ -68,6 +77,8 @@ default = [
   "kamu.draft_reply",
   "kamu.current_time",
   "kamu.location",
+  "kamu.remember",
+  "kamu.memory_search",
   "web.search",
   "web.fetch",
 ]

@@ -6,7 +6,8 @@ model could carry injected instructions forward without the taint marker.
 Taint is per conversation and sticky, even after tainted turns are dropped.
 So is the private label (the conversation has held the user's private data),
 and the set of known URLs (hashes only) that egress tools may use freely.
-Reasoning is never stored.
+Reasoning is never stored. The memories table holds the notes the user
+approved (kamu.store.memory); they never expire.
 """
 
 from __future__ import annotations
@@ -42,6 +43,13 @@ CREATE TABLE IF NOT EXISTS turns (
 );
 CREATE INDEX IF NOT EXISTS turns_conv ON turns(conversation_id, id);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    text TEXT NOT NULL,
+    private INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL,
+    created REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS approvals (
     approval_id TEXT PRIMARY KEY,
     conversation_id TEXT,
@@ -68,6 +76,15 @@ MAX_URLS_PER_CONVERSATION = 5000
 
 def estimate_tokens(chars: int) -> int:
     return int(chars / CHARS_PER_TOKEN) + 1
+
+
+@dataclass(frozen=True)
+class MemoryRow:
+    id: int
+    text: str
+    private: bool
+    source: str  # "user" (added by the user) or "kamu" (proposed by the model, approved by the user)
+    created: float
 
 
 @dataclass(frozen=True)
@@ -229,6 +246,28 @@ class StateStore:
         )
         self.db.execute("DELETE FROM approvals WHERE expires_at < ?", (int(cutoff),))
         return int(n)
+
+    # ---- memories -----------------------------------------------------------
+
+    def memories(self) -> list[MemoryRow]:
+        rows = self.db.execute("SELECT id, text, private, source, created FROM memories ORDER BY id").fetchall()
+        return [MemoryRow(r[0], r[1], bool(r[2]), r[3], r[4]) for r in rows]
+
+    def add_memory(self, text: str, private: bool, source: str) -> MemoryRow:
+        now = time.time()
+        cur = self.db.execute(
+            "INSERT INTO memories(text, private, source, created) VALUES (?, ?, ?, ?)",
+            (text, int(private), source, now),
+        )
+        assert cur.lastrowid is not None
+        return MemoryRow(cur.lastrowid, text, private, source, now)
+
+    def delete_memory(self, memory_id: int) -> bool:
+        return self.db.execute("DELETE FROM memories WHERE id = ?", (memory_id,)).rowcount == 1
+
+    def set_memory_private(self, memory_id: int, private: bool) -> bool:
+        cur = self.db.execute("UPDATE memories SET private = ? WHERE id = ?", (int(private), memory_id))
+        return cur.rowcount == 1
 
     # ---- approvals ----------------------------------------------------------
 

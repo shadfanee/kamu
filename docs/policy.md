@@ -107,6 +107,10 @@ from an earlier egress result (exact match). Otherwise it becomes an approval
 request, and the approval shows the exact arguments. Act-tier tools are not
 affected: they always ask. Details and the reasoning are in [web.md](web.md).
 
+Memory notes follow the same rule without a label: a `kamu.memory_search`
+result holding a private note marks the conversation private. `kamu.remember`
+must be Act tier; the gateway refuses it at any other tier ([memory.md](memory.md)).
+
 With `gateway.approval_wait` set, a reply waits that many seconds for the
 decision and then goes on with the result. Otherwise the reply ends, and an
 approved action's result is added to the conversation.

@@ -89,6 +89,20 @@ class LocalApproval(_In):
     action_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
+class MemoryRequest(_In):
+    """Read or change the notes Kamu keeps (CLI socket only: someone at the machine).
+
+    ``list``; ``add`` (``text``, optional ``private``); ``forget``, ``private``
+    and ``public`` (``id``). Always answered with ``memories``, or ``error``.
+    """
+
+    type: Literal["memory"]
+    op: Literal["list", "add", "forget", "private", "public"]
+    id: Annotated[int, Field(ge=1)] | None = None
+    text: Annotated[str, Field(min_length=1, max_length=5000)] | None = None
+    private: bool = False
+
+
 class Cancel(_In):
     """Cancel the in-flight reply for a message (e.g. Ctrl-C in kamu-chat)."""
 
@@ -107,6 +121,7 @@ Inbound = Annotated[
     | Resume
     | AuditRequest
     | LocalApproval
+    | MemoryRequest
     | Cancel,
     Field(discriminator="type"),
 ]
@@ -124,7 +139,7 @@ APP_TYPES = frozenset(
         "cancel",
     }
 )
-CLI_ONLY_TYPES = frozenset({"resume", "audit_request", "local_approval"})
+CLI_ONLY_TYPES = frozenset({"resume", "audit_request", "local_approval", "memory"})
 
 
 # ---- kamu -> client ---------------------------------------------------------
@@ -259,8 +274,38 @@ class Audit(_Out):
     head: str | None = None
 
 
+class MemoryNote(_Out):
+    id: int
+    text: str
+    private: bool
+    source: Literal["user", "kamu"]
+    created: int
+
+
+class Memories(_Out):
+    """CLI socket only: every note, oldest first, after a ``memory`` request.
+    ``changed`` names the note the request added or changed, if any."""
+
+    type: Literal["memories"] = "memories"
+    op: str
+    notes: list[MemoryNote]
+    changed: int | None = None
+    detail: str | None = None
+
+
 Outbound = (
-    Status | System | Session | Token | Reasoning | ToolEvent | MessageDone | ApprovalRequest | Notify | Error | Audit
+    Status
+    | System
+    | Session
+    | Token
+    | Reasoning
+    | ToolEvent
+    | MessageDone
+    | ApprovalRequest
+    | Notify
+    | Error
+    | Audit
+    | Memories
 )
 
 

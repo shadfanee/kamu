@@ -135,6 +135,38 @@ async def cmd_audit(a: argparse.Namespace) -> int:
     return 0
 
 
+async def cmd_memory(a: argparse.Namespace) -> int:
+    req: dict[str, Any] = {"type": "memory", "op": a.op}
+    if a.op == "add":
+        if not a.text:
+            print("kamu-ctl: memory add needs the note's text", file=sys.stderr)
+            return 2
+        req.update(text=" ".join(a.text), private=a.private)
+    elif a.op in ("forget", "private", "public"):
+        if len(a.text) != 1 or not (a.text[0].isascii() and a.text[0].isdigit()):
+            print(f"kamu-ctl: memory {a.op} needs one note number", file=sys.stderr)
+            return 2
+        req["id"] = int(a.text[0])
+    c = await _with_client(a)
+    try:
+        await c.wait_for("status", timeout=10)
+        await c.send(req)
+        reply = await c.wait_for("memories", "error", timeout=10)
+    finally:
+        await c.close()
+    if reply.get("type") == "error":
+        print(f"kamu-ctl: {reply.get('code')} {clean(str(reply.get('detail') or ''))}".rstrip(), file=sys.stderr)
+        return 1
+    if a.json:
+        print(json.dumps(reply, indent=2))
+        return 0
+    from kamu.cli.chat import memory_rows
+
+    for _, line in memory_rows(reply):
+        print(line)
+    return 0
+
+
 def format_audit(events: list[dict[str, Any]]) -> str:
     lines = []
     for e in events:
@@ -410,6 +442,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=50)
     p.add_argument("--json", action="store_true")
 
+    p = sub.add_parser("memory", help="list, add or forget the notes Kamu keeps about you")
+    p.add_argument("op", nargs="?", default="list", choices=["list", "add", "forget", "private", "public"])
+    p.add_argument("text", nargs="*", help="add: the note; forget/private/public: its number")
+    p.add_argument("--private", action="store_true", help="add: keep it out of the prompt")
+    p.add_argument("--json", action="store_true")
+
     cfgp = sub.add_parser("config", help="check, diff or render kamu.toml")
     csub = cfgp.add_subparsers(dest="config_cmd", required=True)
     p = csub.add_parser("check", help="validate kamu.toml and the policy")
@@ -461,6 +499,7 @@ def main(argv: list[str] | None = None) -> None:
         "resume": cmd_resume,
         "model": cmd_model,
         "audit": cmd_audit,
+        "memory": cmd_memory,
         "services": cmd_services,
         "restart": cmd_restart,
         "journal": cmd_journal,

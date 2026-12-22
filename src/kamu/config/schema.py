@@ -279,6 +279,25 @@ class Locale(_Model):
     date_in_prompt: bool = True
 
 
+class Memory(_Model):
+    """Notes Kamu keeps about the user across conversations (see docs/memory.md).
+
+    The model can only propose a note (``kamu.remember``, always Act tier); the
+    user approves each one, or adds and removes notes with ``/memory`` in
+    kamu-chat or ``kamu-ctl memory``. Notes marked private are left out of the
+    prompt and reached only through ``kamu.memory_search``, which marks the
+    conversation private.
+    """
+
+    # Most notes kept; adding past this asks the user to forget some first.
+    max_items: Annotated[int, Field(ge=1, le=2000)] = 200
+    # Longest single note, in characters. Notes are one line each.
+    max_chars: Annotated[int, Field(ge=20, le=2000)] = 500
+    # Characters of (non-private) notes put into every system prompt, newest
+    # first. 0: none, and the model looks notes up with kamu.memory_search.
+    prompt_chars: Annotated[int, Field(ge=0, le=20_000)] = 2000
+
+
 class Web(_Model):
     """kamu-web: the only component that reaches the internet (web search and page fetch).
 
@@ -619,6 +638,7 @@ class KamuConfig(_Model):
     gateway: Gateway = Gateway()
     context: Context = Context()
     locale: Locale = Locale()
+    memory: Memory = Memory()
     web: Web = Web()
     model: ModelCfg = ModelCfg()
     mcp: tuple[McpServer, ...] = ()

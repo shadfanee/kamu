@@ -266,6 +266,8 @@ def approval_reason(msg: dict[str, Any]) -> str | None:
     head, sep, why = summary.partition(": ")
     if sep and head.startswith("Send to the internet with "):
         return f"it sends this to the internet, and {why}."
+    if (msg.get("action") or {}).get("tool") == "kamu.remember":
+        return "Kamu would keep this note and use it in future conversations."
     return None
 
 
