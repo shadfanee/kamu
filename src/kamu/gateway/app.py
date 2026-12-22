@@ -16,7 +16,7 @@ from kamu import __version__
 from kamu.approvals.registry import DeviceRegistry
 from kamu.backends import make_backend
 from kamu.backends.base import ModelBackend
-from kamu.config.load import ConfigError, check_policy_against_config, load_config, load_policy
+from kamu.config.load import ConfigError, check_policy_against_config, config_warnings, load_config, load_policy
 from kamu.config.policy import Policy
 from kamu.config.schema import KamuConfig
 from kamu.config.secrets import SecretError, read_secret
@@ -79,6 +79,8 @@ def build_gateway(
     problems = check_policy_against_config(cfg, policy)
     for p in problems:
         log.warning("policy: %s", p)
+    for w in config_warnings(cfg):
+        log.warning("config: %s", w)
     try:
         prompt = rt.system_prompt.read_text(encoding="utf-8")
     except FileNotFoundError:

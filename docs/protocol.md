@@ -152,6 +152,21 @@ Answered with `memories`, or `error {code: "bad_request"}` with a `detail`
 for the user (no such note, too long, too many notes, no key for private
 notes). On the main socket it gets `error {code: "forbidden"}`.
 
+### `compact` (CLI socket only)
+
+```json
+{"type": "compact", "conversation_id": "c-7f3a"}
+```
+
+Summarises the older part of a conversation now (`/compact` in kamu-chat),
+keeping only the newest exchange as it was; it runs even with
+`context.compact` off. On success every client gets
+`notify {kind: "compacted", ref_id: conversation_id}`. Otherwise the answer is
+`error {code: "bad_request"}` with a `detail` (nothing older to summarise, or
+the summary could not be written), or `error {code: "busy"}` while a reply
+to that conversation is running. On the main socket it gets
+`error {code: "forbidden"}`.
+
 ## Kamu → client
 
 ### `session` (CLI socket only)
@@ -304,7 +319,21 @@ conversation context.
 Kinds: `stopped`, `resumed`, `action_done`, `action_failed`, `action_denied`,
 `action_expired`, `approval_rejected` (a decision failed verification;
 `ref_id` is the approval id), `reply_ready` (a reply finished after its client
-disconnected; `ref_id` is the message id), `config_warning`.
+disconnected; `ref_id` is the message id), `config_warning`, `compacted`
+(older messages of conversation `ref_id` were summarised).
+
+### Context and compaction
+
+When a reply leaves a conversation's stored context at `context.compact_at`
+of the budget or more (default 80%), the gateway has the model summarise the
+oldest exchanges, with no tools, keeping the newest `context.compact_keep` of
+the budget (default 40%) as they were. The summary goes in the system prompt
+from then on; the summarised turns stay stored until they expire but are no
+longer sent. A message sent while a summary is being written waits for it. If
+the summary fails, nothing changes and old turns are left out as before. A
+summary of a conversation that read untrusted content is itself wrapped as
+untrusted data, and stays so when later summaries fold it in. Each compaction
+is audited (`compacted` or `compact_failed`; never the summary text).
 
 ### `error`
 
@@ -313,7 +342,9 @@ disconnected; `ref_id` is the message id), `config_warning`.
 ```
 
 Codes: `bad_request`, `forbidden`, `too_large`, `busy`, `model_unavailable`,
-`timeout`, `cancelled`, `unsupported`, `approval_rejected`, `internal`. An
+`timeout`, `cancelled`, `unsupported`, `approval_rejected`, `internal`,
+`context_full` (the conversation no longer fits the model's context; a summary
+is started so that sending again works). An
 `error` with a `message_id` ends that reply; no `message_done` follows. An
 optional `detail` string may explain; it never contains secrets or message
 content.
@@ -371,7 +402,7 @@ to the main socket.
 | Message | Main socket | CLI socket |
 | --- | --- | --- |
 | `user_message`, `approval_decision`, `stop`, `status_request`, `model_load`, `model_unload`, `system_request`, `cancel` | yes | yes (but see below) |
-| `resume`, `audit_request`, `memory` | `forbidden` | yes |
+| `resume`, `audit_request`, `memory`, `compact` | `forbidden` | yes |
 | `local_approval` | `forbidden` | if `gateway.cli.approvals` is on, else `forbidden` |
 
 `approval_decision` is accepted on both sockets but only counts if its

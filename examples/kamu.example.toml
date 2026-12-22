@@ -119,6 +119,16 @@ max_tokens = 0
 reserve_tokens = 8192
 # Hard cap on stored turns per conversation (default 200).
 max_turns = 200
+# Auto-compact: once stored context reaches compact_at of max_tokens, the
+# model summarises the oldest exchanges (with no tools) after the reply,
+# keeping the newest compact_keep of the budget as they were. The originals
+# stay stored until they expire. In a conversation that read emails or web
+# pages the summary is treated as untrusted data. /compact runs it now.
+compact = true
+compact_at = 0.8
+compact_keep = 0.4
+# Longest summary, in characters (default 4000).
+summary_chars = 4000
 
 [memory]
 # Notes Kamu keeps about you across conversations (docs/memory.md). You

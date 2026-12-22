@@ -25,7 +25,9 @@ CREATE TABLE IF NOT EXISTS conversations (
     created REAL NOT NULL,
     updated REAL NOT NULL,
     tainted INTEGER NOT NULL DEFAULT 0,
-    private INTEGER NOT NULL DEFAULT 0
+    private INTEGER NOT NULL DEFAULT 0,
+    summary TEXT,
+    summary_untrusted INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS urls (
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -39,7 +41,8 @@ CREATE TABLE IF NOT EXISTS turns (
     exchange INTEGER NOT NULL,
     ts REAL NOT NULL,
     message TEXT NOT NULL,
-    chars INTEGER NOT NULL
+    chars INTEGER NOT NULL,
+    compacted INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS turns_conv ON turns(conversation_id, id);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -129,6 +132,12 @@ class StateStore:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(conversations)")}
         if cols and "private" not in cols:
             self.db.execute("ALTER TABLE conversations ADD COLUMN private INTEGER NOT NULL DEFAULT 0")
+        if cols and "summary" not in cols:
+            self.db.execute("ALTER TABLE conversations ADD COLUMN summary TEXT")
+            self.db.execute("ALTER TABLE conversations ADD COLUMN summary_untrusted INTEGER NOT NULL DEFAULT 0")
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(turns)")}
+        if cols and "compacted" not in cols:
+            self.db.execute("ALTER TABLE turns ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(memories)")}
         if cols and "kind" not in cols:
             # 0.4.0 notes: a private flag, no kinds. Private notes get a placeholder
@@ -241,7 +250,8 @@ class StateStore:
         """
         cutoff = time.time() - max_age_days * 86400
         rows = self.db.execute(
-            "SELECT exchange, message, chars FROM turns WHERE conversation_id = ? AND ts >= ? ORDER BY id",
+            "SELECT exchange, message, chars FROM turns WHERE conversation_id = ? AND ts >= ? AND compacted = 0"
+            " ORDER BY id",
             (conversation_id, cutoff),
         ).fetchall()
         exchanges: dict[int, list[tuple[str, int]]] = {}
@@ -260,9 +270,58 @@ class StateStore:
             picked.append([json.loads(m) for m, _ in items])
         return [m for ex_msgs in reversed(picked) for m in ex_msgs]
 
+    # ---- compaction ----------------------------------------------------------
+
+    def summary(self, conversation_id: str) -> tuple[str, bool] | None:
+        """The conversation's summary of its compacted turns, and whether it is untrusted."""
+        row = self.db.execute(
+            "SELECT summary, summary_untrusted FROM conversations WHERE id = ?", (conversation_id,)
+        ).fetchone()
+        return (row[0], bool(row[1])) if row and row[0] else None
+
+    def live_exchanges(self, conversation_id: str, max_age_days: int) -> list[tuple[int, list[dict[str, Any]], int]]:
+        """Exchanges not yet compacted, oldest first: (number, messages, characters)."""
+        cutoff = time.time() - max_age_days * 86400
+        rows = self.db.execute(
+            "SELECT exchange, message, chars FROM turns WHERE conversation_id = ? AND ts >= ? AND compacted = 0"
+            " ORDER BY id",
+            (conversation_id, cutoff),
+        ).fetchall()
+        out: dict[int, tuple[list[dict[str, Any]], int]] = {}
+        for ex, msg, chars in rows:
+            msgs, total = out.get(ex, ([], 0))
+            msgs.append(json.loads(msg))
+            out[ex] = (msgs, total + chars)
+        return [(ex, msgs, chars) for ex, (msgs, chars) in sorted(out.items())]
+
+    def compact(self, conversation_id: str, summary: str, untrusted: bool, through_exchange: int) -> int:
+        """Store a summary and take exchanges up to ``through_exchange`` out of the context.
+        They stay stored until they expire. Returns how many turns were compacted."""
+        self._ensure(conversation_id)
+        self.db.execute("BEGIN")
+        try:
+            self.db.execute(
+                "UPDATE conversations SET summary = ?, summary_untrusted = ? WHERE id = ?",
+                (summary, int(untrusted), conversation_id),
+            )
+            n = self.db.execute(
+                "UPDATE turns SET compacted = 1 WHERE conversation_id = ? AND exchange <= ? AND compacted = 0",
+                (conversation_id, through_exchange),
+            ).rowcount
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        return int(n)
+
     def prune(self, max_age_days: int) -> int:
         cutoff = time.time() - max_age_days * 86400
         n = self.db.execute("DELETE FROM turns WHERE ts < ?", (cutoff,)).rowcount
+        # A summary goes with the last of the turns it summarises.
+        self.db.execute(
+            "UPDATE conversations SET summary = NULL, summary_untrusted = 0 WHERE summary IS NOT NULL"
+            " AND id NOT IN (SELECT DISTINCT conversation_id FROM turns WHERE compacted = 1)"
+        )
         self.db.execute(
             "DELETE FROM conversations WHERE updated < ? AND id NOT IN (SELECT DISTINCT conversation_id FROM turns)",
             (cutoff,),

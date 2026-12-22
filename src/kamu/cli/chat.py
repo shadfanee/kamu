@@ -31,6 +31,7 @@ COMMANDS: tuple[tuple[str, str], ...] = (
     ("/approvals", "decide actions waiting for approval"),
     ("/memory", "notes Kamu keeps about you (/memory help)"),
     ("/stop", "stop all tools now"),
+    ("/compact", "summarise the older part of this conversation"),
     ("/new", "start a new conversation"),
     ("/clear", "clear the screen and start a new conversation"),
     ("/quit", "leave"),
@@ -136,7 +137,13 @@ class Chat:
             code = clean(str(msg.get("code")))
             detail = f" ({clean(str(msg['detail']))})" if msg.get("detail") else ""
             if mid is not None and mid == self.pending:
-                self.ui.reply_failed("interrupted" if code == "cancelled" else f"error: {code}{detail}")
+                if code == "context_full":
+                    self.ui.reply_failed(
+                        "the conversation no longer fits the model's context. Kamu is summarising older "
+                        "messages: send it again, or start over with /new"
+                    )
+                else:
+                    self.ui.reply_failed("interrupted" if code == "cancelled" else f"error: {code}{detail}")
                 self.finish()
             else:
                 self.ui.notice(f"error: {code}{detail}", "err")
@@ -153,7 +160,10 @@ class Chat:
         elif t == "notify":
             kind = str(msg.get("kind"))
             ref = msg.get("ref_id")
-            if kind in ("stopped", "resumed"):
+            if kind == "compacted":
+                if ref == self.conversation:
+                    self.ui.notice("Older messages were summarised to make room. The summary is used from now on.")
+            elif kind in ("stopped", "resumed"):
                 self.ui.notice(
                     "Tools stopped. Resume with `kamu-ctl resume`." if kind == "stopped" else "Tools resumed.",
                     "warn" if kind == "stopped" else "ok",
@@ -246,6 +256,9 @@ class Chat:
                 self.ui.approval(req)
         elif line == "/memory" or line.startswith("/memory "):
             await self.memory(line.removeprefix("/memory").strip())
+        elif line == "/compact":
+            self.ui.notice("Summarising the older part of this conversation…")
+            await self.client.send({"type": "compact", "conversation_id": self.conversation})
         elif line in ("/new", "/clear"):
             self.conversation = "cli-" + uuid.uuid4().hex[:12]
             self.mine.clear()

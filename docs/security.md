@@ -80,6 +80,13 @@ Limits live in code and in the operating system, never in the prompt.
 * **Approved notes are trusted.** A note you approve goes into every future
   prompt. Read a proposed note before approving it, especially when the card
   says the conversation read an email or a web page.
+* **Summaries are model-written.** Auto-compact replaces old turns with a
+  summary the model writes, with no tools. It can lose or garble details, and
+  an injected instruction can survive in it in the model's own words. So a
+  summary of a conversation that read untrusted content is wrapped as
+  untrusted data, the conversation keeps its taint and private marks, and a
+  summary never becomes a memory note. The summarised turns stay stored until
+  they expire, and the audit log records each compaction.
 * **The firewall guards local users only.** Rules match connections from this
   machine. They don't replace binding services to loopback.
 * **The model server has tools of its own.** Recent llama-server builds can run

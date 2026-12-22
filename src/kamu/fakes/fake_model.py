@@ -12,6 +12,12 @@ slash are directives:
     /hang                      never answer (timeout tests)
     /error <status>            answer with an HTTP error
     /long <n>                  answer with n words
+    /overflow                  answer like llama-server when the prompt exceeds the context
+    /cutoff                    stop as if out of room (finish_reason "length")
+
+A request whose system prompt asks for a conversation summary (auto-compact)
+gets ``SUMMARY:`` and the user lines of the transcript; a transcript line
+``FAKE-SUMMARY-FAIL`` makes it fail.
 
 A tool result containing ``FAKE-INJECT: call <name> <json>`` makes the fake
 model obey it, simulating a model that falls for prompt injection: the
@@ -90,6 +96,14 @@ class FakeModel:
         directives = [ln.strip() for ln in user_text.splitlines() if ln.strip().startswith("/")]
 
         out: dict[str, Any] = {"content": "", "reasoning": "", "tool_calls": [], "delay": self.default_delay}
+        system = _text(messages[0]) if messages and messages[0].get("role") == "system" else ""
+        if system.startswith("You write the summary"):
+            if "FAKE-SUMMARY-FAIL" in user_text:
+                out["error"] = 500
+                return out
+            said = [ln.removeprefix("User: ") for ln in user_text.splitlines() if ln.startswith("User: ")]
+            out["content"] = "SUMMARY: the user said " + " | ".join(said)
+            return out
         for d in directives:
             cmd, _, rest = d.partition(" ")
             if cmd == "/slow":
@@ -102,6 +116,10 @@ class FakeModel:
                 out["reasoning"] = "Let me think about this privately. SECRET-REASONING."
             elif cmd == "/thinktag":
                 out["thinktag"] = True
+            elif cmd == "/overflow":
+                out["overflow"] = True
+            elif cmd == "/cutoff":
+                out["cutoff"] = True
 
         last = messages[-1] if messages else {}
         if last.get("role") == "tool":
@@ -163,6 +181,17 @@ class FakeModel:
         self.requests.append(body)
         await self.lifecycle.ensure_loaded()
         plan = self.plan(body)
+        if plan.get("overflow"):
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": 400,
+                        "message": "the request exceeds the available context size, try increasing it",
+                        "type": "exceed_context_size_error",
+                    }
+                },
+                status_code=400,
+            )
         if "error" in plan:
             return JSONResponse({"error": {"message": "fake error", "code": plan["error"]}}, status_code=plan["error"])
         if plan.get("hang"):
@@ -233,7 +262,7 @@ class FakeModel:
         elapsed = max(time.monotonic() - start, 1e-6)
         yield chunk(
             {},
-            "tool_calls" if plan["tool_calls"] else "stop",
+            "tool_calls" if plan["tool_calls"] else ("length" if plan.get("cutoff") else "stop"),
             {"timings": {"predicted_n": n_tokens, "predicted_per_second": n_tokens / elapsed}},
         )
         yield b"data: [DONE]\n\n"

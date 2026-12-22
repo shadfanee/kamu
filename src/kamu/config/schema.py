@@ -356,6 +356,21 @@ class Context(_Model):
     max_tokens: Annotated[int, Field(ge=0)] = 0
     reserve_tokens: Annotated[int, Field(ge=256)] = 8192
     max_turns: Annotated[int, Field(ge=1, le=10_000)] = 200
+    # Auto-compact: when a conversation's history passes compact_at of
+    # max_tokens, the model summarises the oldest exchanges (no tools) after
+    # the reply, keeping the newest compact_keep of the budget as they were.
+    # The summary replaces them in the prompt; the originals stay stored until
+    # they expire. In a tainted conversation the summary is untrusted data.
+    compact: bool = True
+    compact_at: Annotated[float, Field(ge=0.3, le=0.95)] = 0.8
+    compact_keep: Annotated[float, Field(ge=0.05, le=0.8)] = 0.4
+    summary_chars: Annotated[int, Field(ge=500, le=40_000)] = 4000
+
+    @model_validator(mode="after")
+    def _compact_range(self) -> Context:
+        if self.compact_keep >= self.compact_at:
+            raise ValueError("context.compact_keep must be smaller than context.compact_at")
+        return self
 
 
 # Flags kamu sets itself. A deployment must not pass them in model.server.args.

@@ -74,7 +74,9 @@ class OpenAIBackend:
         try:
             async with self.client.stream("POST", self.chat_url, json=body) as r:
                 if r.status_code != 200:
-                    await r.aread()
+                    raw = await r.aread()
+                    if _context_full(raw):
+                        raise ModelError("context_full", "the request is larger than the model's context")
                     raise ModelError("http_error", f"status {r.status_code}")
                 async for line in r.aiter_lines():
                     if not line.startswith("data:"):
@@ -90,6 +92,8 @@ class OpenAIBackend:
                     if not isinstance(obj, dict):
                         continue
                     if "error" in obj:
+                        if _context_full(json.dumps(obj).encode()):
+                            raise ModelError("context_full", "the request is larger than the model's context")
                         raise ModelError("model_error", "error in stream")
                     timings = obj.get("timings")
                     if isinstance(timings, dict) and isinstance(timings.get("predicted_per_second"), (int, float)):
@@ -204,3 +208,18 @@ class LlamaSwapBackend(OpenAIBackend):
             raise ModelError("unavailable", type(e).__name__) from None
         if r.status_code not in (200, 204):
             raise ModelError("http_error", f"status {r.status_code}")
+
+
+def _context_full(body: bytes) -> bool:
+    """llama-server's (and llama-swap's) answer to a prompt that doesn't fit the context."""
+    try:
+        err = json.loads(body).get("error")
+    except (ValueError, AttributeError):
+        return b"exceed" in body and b"context" in body
+    if not isinstance(err, dict):
+        return False
+    kind = str(err.get("type") or "")
+    message = str(err.get("message") or "").lower()
+    return kind == "exceed_context_size_error" or (
+        "context" in message and ("exceed" in message or "too long" in message)
+    )

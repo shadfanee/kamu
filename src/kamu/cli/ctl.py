@@ -192,7 +192,14 @@ def format_audit(events: list[dict[str, Any]]) -> str:
 
 
 def cmd_config_check(a: argparse.Namespace) -> int:
-    from kamu.config.load import ConfigError, check_host, check_policy_against_config, load_config, load_policy
+    from kamu.config.load import (
+        ConfigError,
+        check_host,
+        check_policy_against_config,
+        config_warnings,
+        load_config,
+        load_policy,
+    )
 
     try:
         cfg = load_config(a.config)
@@ -200,6 +207,8 @@ def cmd_config_check(a: argparse.Namespace) -> int:
         print(e.render(), file=sys.stderr)
         return 2
     ok = True
+    for w in config_warnings(cfg):
+        print(f"warning: {w}")
     policy_path = a.policy or cfg.paths.policy
     try:
         policy = load_policy(policy_path)

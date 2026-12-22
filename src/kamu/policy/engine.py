@@ -148,11 +148,17 @@ def _egress_escalation(
 
 # ---- wrapping tool output for the model --------------------------------------
 
-_TAG_LOOKALIKE = re.compile(r"<(\s*/?\s*(?:untrusted|tool_result|tool_error|kamu_notes))", re.IGNORECASE)
+_TAG_LOOKALIKE = re.compile(
+    r"<(\s*/?\s*(?:untrusted|tool_result|tool_error|kamu_notes|conversation_summary|conversation|previous_summary))",
+    re.IGNORECASE,
+)
 
 
 def _escape(text: str) -> str:
     return _TAG_LOOKALIKE.sub(r"&lt;\1", text)
+
+
+escape_tags = _escape
 
 
 def truncate(text: str, limit: int) -> str:

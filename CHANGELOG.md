@@ -5,6 +5,29 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
+### Added
+- Auto-compact (`context.compact`, on by default): when a reply leaves stored context at
+  `context.compact_at` of the budget (80%), the model summarises the oldest exchanges after the
+  reply, with no tools, keeping the newest `context.compact_keep` (40%) as they were. The
+  summary goes in the system prompt, so the prompt's start stays the same (and llama-server's
+  cache keeps working) until the next compaction. Summarised turns stay stored until they
+  expire. In a conversation that read untrusted content the summary is wrapped as untrusted
+  data, and later summaries that fold it in stay untrusted. If the summary fails, old turns are
+  dropped as before. Audit: `compacted`, `compact_failed`.
+- `/compact` in kamu-chat, and the CLI-only `compact` request: summarise everything but the
+  newest exchange now.
+- A prompt larger than the model's context now ends with `error {code: "context_full"}` and a
+  clear message in kamu-chat, and starts a summary so that sending again works.
+- A reply cut off for lack of room (`finish_reason` `length`) says so.
+- `kamu-ctl config-check` and the gateway warn when history, tool results and the reply can
+  together exceed `model.context_window`.
+
+### Changed
+- The state database gains `summary` columns on conversations and `compacted` on turns
+  (migrated automatically).
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

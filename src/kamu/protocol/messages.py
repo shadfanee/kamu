@@ -107,6 +107,13 @@ class MemoryRequest(_In):
     label: Annotated[str, Field(max_length=200)] | None = None
 
 
+class Compact(_In):
+    """Summarise the older part of a conversation now (``/compact``). CLI socket only."""
+
+    type: Literal["compact"]
+    conversation_id: Id
+
+
 class Cancel(_In):
     """Cancel the in-flight reply for a message (e.g. Ctrl-C in kamu-chat)."""
 
@@ -126,6 +133,7 @@ Inbound = Annotated[
     | AuditRequest
     | LocalApproval
     | MemoryRequest
+    | Compact
     | Cancel,
     Field(discriminator="type"),
 ]
@@ -143,7 +151,7 @@ APP_TYPES = frozenset(
         "cancel",
     }
 )
-CLI_ONLY_TYPES = frozenset({"resume", "audit_request", "local_approval", "memory"})
+CLI_ONLY_TYPES = frozenset({"resume", "audit_request", "local_approval", "memory", "compact"})
 
 
 # ---- kamu -> client ---------------------------------------------------------
@@ -334,4 +342,5 @@ class ErrorCode:
     APPROVAL_REJECTED = "approval_rejected"
     INTERNAL = "internal"
     CANCELLED = "cancelled"
+    CONTEXT_FULL = "context_full"
     UNSUPPORTED = "unsupported"

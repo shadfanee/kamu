@@ -129,6 +129,24 @@ def check_policy_against_config(cfg: KamuConfig, policy: Policy) -> list[str]:
     return problems
 
 
+def config_warnings(cfg: KamuConfig) -> list[str]:
+    """Settings that are valid but likely to cause trouble."""
+    from kamu.store.state import CHARS_PER_TOKEN
+
+    warnings = []
+    g = cfg.gateway
+    tools = int(g.max_tool_calls * g.tool_result_max_chars / CHARS_PER_TOKEN)
+    worst = cfg.context_max_tokens + tools + cfg.context.reserve_tokens
+    if worst > cfg.model.context_window:
+        warnings.append(
+            f"one turn can need about {worst} tokens (history {cfg.context_max_tokens} + {g.max_tool_calls} tool "
+            f"results of up to {g.tool_result_max_chars} characters + {cfg.context.reserve_tokens} for the reply), "
+            f"more than model.context_window ({cfg.model.context_window}); lower context.max_tokens, "
+            "gateway.max_tool_calls or gateway.tool_result_max_chars"
+        )
+    return warnings
+
+
 # --- checks against the machine ------------------------------------------
 
 
