@@ -1,9 +1,11 @@
-"""Gateway state in SQLite: conversation context, taint, Stop, pending approvals.
+"""Gateway state in SQLite: conversation context, labels, Stop, pending approvals.
 
 Context keeps recent turns per conversation, limited by a token budget and an
 age limit. Old turns are **dropped, not summarised**: a summary written by the
 model could carry injected instructions forward without the taint marker.
 Taint is per conversation and sticky, even after tainted turns are dropped.
+So is the private label (the conversation has held the user's private data),
+and the set of known URLs (hashes only) that egress tools may use freely.
 Reasoning is never stored.
 """
 
@@ -21,7 +23,14 @@ CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     created REAL NOT NULL,
     updated REAL NOT NULL,
-    tainted INTEGER NOT NULL DEFAULT 0
+    tainted INTEGER NOT NULL DEFAULT 0,
+    private INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS urls (
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    url_hash TEXT NOT NULL,
+    ts REAL NOT NULL,
+    PRIMARY KEY (conversation_id, url_hash)
 );
 CREATE TABLE IF NOT EXISTS turns (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -53,6 +62,9 @@ CREATE TABLE IF NOT EXISTS approvals (
 # Rough characters-per-token for budgeting. Conservative for English and code.
 CHARS_PER_TOKEN = 3.0
 
+# Known URLs kept per conversation; the oldest are forgotten first.
+MAX_URLS_PER_CONVERSATION = 5000
+
 
 def estimate_tokens(chars: int) -> int:
     return int(chars / CHARS_PER_TOKEN) + 1
@@ -78,7 +90,14 @@ class StateStore:
         self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
+        self._migrate()
         self.db.executescript(SCHEMA)
+
+    def _migrate(self) -> None:
+        """Bring a database from an older kamu up to date (columns added later)."""
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(conversations)")}
+        if cols and "private" not in cols:
+            self.db.execute("ALTER TABLE conversations ADD COLUMN private INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         self.db.close()
@@ -118,6 +137,36 @@ class StateStore:
     def mark_tainted(self, conversation_id: str) -> None:
         self._ensure(conversation_id)
         self.db.execute("UPDATE conversations SET tainted = 1 WHERE id = ?", (conversation_id,))
+
+    def is_private(self, conversation_id: str) -> bool:
+        row = self.db.execute("SELECT private FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+        return bool(row and row[0])
+
+    def mark_private(self, conversation_id: str) -> None:
+        self._ensure(conversation_id)
+        self.db.execute("UPDATE conversations SET private = 1 WHERE id = ?", (conversation_id,))
+
+    def add_url_hashes(self, conversation_id: str, hashes: list[str]) -> None:
+        if not hashes:
+            return
+        self._ensure(conversation_id)
+        now = time.time()
+        self.db.executemany(
+            "INSERT INTO urls(conversation_id, url_hash, ts) VALUES (?, ?, ?) "
+            "ON CONFLICT(conversation_id, url_hash) DO UPDATE SET ts = excluded.ts",
+            [(conversation_id, h, now) for h in hashes],
+        )
+        self.db.execute(
+            "DELETE FROM urls WHERE conversation_id = ? AND url_hash NOT IN "
+            "(SELECT url_hash FROM urls WHERE conversation_id = ? ORDER BY ts DESC LIMIT ?)",
+            (conversation_id, conversation_id, MAX_URLS_PER_CONVERSATION),
+        )
+
+    def knows_url_hash(self, conversation_id: str, url_hash: str) -> bool:
+        row = self.db.execute(
+            "SELECT 1 FROM urls WHERE conversation_id = ? AND url_hash = ?", (conversation_id, url_hash)
+        ).fetchone()
+        return row is not None
 
     def append_exchange(self, conversation_id: str, messages: list[dict[str, Any]]) -> None:
         """Store one exchange: the user message and everything that answered it."""

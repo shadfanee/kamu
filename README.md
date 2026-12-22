@@ -27,6 +27,12 @@ by the prompt.
   registered phone, over the hash of the exact stored action.
 * **Taint tracking**: once untrusted content enters a conversation, it is
   marked, and anything produced afterwards says so.
+* **Web access, kept apart**: optional web search and page fetch run in a
+  separate service (its own user, Unix socket, firewall limited to public
+  HTTP(S)). Once your mail is in a conversation, nothing goes to the web
+  without your approval ([docs/web.md](docs/web.md)).
+* **Time and location**: built-in tools for the current time and your
+  (operator-set) location, and today's date in the prompt.
 * **Stop**: one message disables every tool; only the local machine can resume.
 * **One config file**: `kamu.toml` describes the whole deployment. kamu
   generates the llama-swap config, hardened systemd units and nftables rules
@@ -51,6 +57,7 @@ flowchart LR
   loop -- HTTP, loopback --> swap[llama-swap - user llm]
   swap --> srv[llama-server on GPU]
   pol -- MCP --> mcp1[MCP servers]
+  pol -- MCP, unix socket --> web[kamu-web - user web] --> inet((Internet))
   appr -. reads .-> reg[(Device registry - root-owned)]
   helper[kamu-helper - root, fixed verbs] -. systemd, nftables .-> swap
   chat -- admin.sock --> helper
@@ -96,6 +103,7 @@ http://127.0.0.1:8000/v1 --backend openai`.
 | `kamu-chat` | members of the CLI group | chat in the terminal: Markdown replies, tool activity, drafts, context left; approves only if `gateway.cli.approvals` is on |
 | `kamu-ctl` | members of the CLI group | control panel (no arguments) or `status`, `stop`, `resume`, `model load/unload`, `audit`, `config check/diff/render` |
 | `kamu-ctl` (helper parts) | members of the admin group | `services`, `restart`, `journal`, `users`, `firewall reload`, `config apply`, `policy apply` |
+| `kamu-web` | systemd, as the web user, socket activated | web search and page fetch for the gateway (optional, [docs/web.md](docs/web.md)) |
 | `kamu-helper` | systemd, as root, socket activated | the fixed verbs above; see [docs/security.md](docs/security.md#the-helper) |
 | `kamu-dev` | anyone | fake model and MCP server plus a gateway in a temp folder |
 

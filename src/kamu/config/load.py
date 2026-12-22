@@ -92,9 +92,11 @@ def load_policy(path: str | Path) -> Policy:
 
 def check_policy_against_config(cfg: KamuConfig, policy: Policy) -> list[str]:
     """Problems where the policy names servers the config doesn't define."""
-    servers = {m.name for m in cfg.mcp} | {"kamu"}
+    from kamu.tools.builtin import BUILTIN_NAMES
+
+    servers = {m.name for m in cfg.mcp_servers} | {"kamu"}
     problems = []
-    builtins = {"kamu.draft_reply"}
+    builtins = BUILTIN_NAMES
     for name, rule in policy.tools.items():
         server = name.partition(".")[0]
         if server not in servers and rule.tier is not Tier.NEVER:
@@ -104,6 +106,17 @@ def check_policy_against_config(cfg: KamuConfig, policy: Policy) -> list[str]:
         if rule.tier is Tier.DRAFT and server != "kamu":
             problems.append(
                 f"policy tool {name!r}: only built-in tools can be Draft tier (an MCP tool may have side effects)"
+            )
+        if server == "web" and cfg.web.enabled and rule.tier is not Tier.NEVER and not rule.egress:
+            problems.append(f"policy tool {name!r}: kamu-web tools reach the internet; mark them egress = true")
+    if any(r.egress and r.tier is not Tier.NEVER for r in policy.tools.values()) and not any(
+        r.private for r in policy.tools.values()
+    ):
+        mail_like = [n for n in policy.tools if n.partition(".")[0] not in ("kamu", "web")]
+        if mail_like:
+            problems.append(
+                "the policy has egress tools but marks no tool private; mark tools that return "
+                "personal data (mail, files) private = true so web calls ask first after reading them"
             )
     for ts in {cfg.gateway.toolset, cfg.gateway.cli_toolset or cfg.gateway.toolset}:
         if policy.toolsets and ts not in policy.toolsets:

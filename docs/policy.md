@@ -92,6 +92,25 @@ Untrusted content is wrapped before the model sees it:
 This wrapping is defence in depth. It helps a well-behaved model; it does
 nothing against a determined injection. The tiers are what protect you.
 
+## Private data and egress
+
+Two more labels decide when a Read tool needs approval after all:
+
+* `private = true` on a tool that returns your personal data (mail, files).
+  Its output marks the conversation **private**, and like taint that is sticky.
+* `egress = true` on a tool whose arguments leave the machine (web search,
+  page fetch). `url_argument` names the argument that holds a URL.
+
+A Read-tier egress call runs on its own only if the conversation is not
+private and, with `url_argument`, the URL came from the user's own message or
+from an earlier egress result (exact match). Otherwise it becomes an approval
+request, and the approval shows the exact arguments. Act-tier tools are not
+affected: they always ask. Details and the reasoning are in [web.md](web.md).
+
+With `gateway.approval_wait` set, a reply waits that many seconds for the
+decision and then goes on with the result. Otherwise the reply ends, and an
+approved action's result is added to the conversation.
+
 ## Caps
 
 * At most `gateway.max_tool_calls` (default 8) tool calls per request,
@@ -111,4 +130,6 @@ run on the machine by someone in `users.cli_group`, turns tools back on.
 1. Add or find the `[[mcp]]` entry in `kamu.toml`.
 2. Add a `[tools."<server>.<tool>"]` line with a tier to the policy, and add
    it to a toolset if you use `[toolsets]`.
+   Mark it `private = true` if it returns personal data, or `egress = true` if
+   its arguments leave the machine.
 3. `kamu-ctl config check`, then restart the gateway.

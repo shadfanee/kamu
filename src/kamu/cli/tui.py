@@ -469,8 +469,13 @@ class TuiUI:
         ]
         for line in render.action_json(req, max_lines=10).split("\n"):
             out.append(("class:menu.args", f"  {line}\n"))
+        why = render.approval_reason(req)
+        if why:
+            out.append(("class:menu.warn", f"Why you're asked: {why}\n"))
         if req.get("tainted"):
-            out.append(("class:menu.warn", "⚠ This conversation has read untrusted content (e.g. an email).\n"))
+            out.append(
+                ("class:menu.warn", "⚠ This conversation has read untrusted content (an email or a web page).\n")
+            )
             out.append(("class:menu.warn", "  Check that this is really what you asked for.\n"))
         out.append(("", "\n"))
         for i, label in enumerate(("Yes, run it", "No, don't run it")):

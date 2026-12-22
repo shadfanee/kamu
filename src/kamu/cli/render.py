@@ -235,7 +235,9 @@ def draft_card(msg: dict[str, Any], width: int, color: bool = True) -> str:
     content: list[RenderableType] = [body] if body.row_count else []
     content.append(Text(clean(str(args.get("body", "")))))
     if msg.get("tainted"):
-        content.append(Text("⚠ This may have been influenced by untrusted content (e.g. an email).", style=WARN))
+        content.append(
+            Text("⚠ This may have been influenced by untrusted content (an email or a web page).", style=WARN)
+        )
     grid = Table.grid()
     for c in content:
         grid.add_row(c)
@@ -258,6 +260,15 @@ def action_json(msg: dict[str, Any], max_lines: int = 16) -> str:
     return "\n".join(lines)
 
 
+def approval_reason(msg: dict[str, Any]) -> str | None:
+    """The reason a normally free web call needs approval, from the request's summary."""
+    summary = clean(str(msg.get("summary") or ""))
+    head, sep, why = summary.partition(": ")
+    if sep and head.startswith("Send to the internet with "):
+        return f"it sends this to the internet, and {why}."
+    return None
+
+
 def approval_card(msg: dict[str, Any], width: int, local: bool, color: bool = True) -> str:
     """The scrollback record of an Act request."""
     tool = clean(str((msg.get("action") or {}).get("tool", "?")))
@@ -266,8 +277,11 @@ def approval_card(msg: dict[str, Any], width: int, local: bool, color: bool = Tr
     head.append(tool, style=f"bold {ACCENT}")
     grid.add_row(head)
     grid.add_row(Text(action_json(msg), style=MUTED))
+    why = approval_reason(msg)
+    if why:
+        grid.add_row(Text(f"Why you're asked: {why}", style=WARN))
     if msg.get("tainted"):
-        grid.add_row(Text("⚠ This conversation has read untrusted content (e.g. an email).", style=WARN))
+        grid.add_row(Text("⚠ This conversation has read untrusted content (an email or a web page).", style=WARN))
     where = "Waiting for your decision below or on your phone." if local else "Approve or deny it on your phone."
     grid.add_row(Text(where, style=MUTED))
     w = min(width, 90)

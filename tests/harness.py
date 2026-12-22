@@ -84,7 +84,7 @@ def text_of(events: list[dict[str, Any]]) -> str:
     return "".join(e["text"] for e in events if e["type"] == "token")
 
 
-def cfg_for(model_url: str, mcp_url: str | None, **gateway: Any) -> KamuConfig:
+def cfg_for(model_url: str, mcp_url: str | None, cfg_extra: dict[str, Any] | None = None, **gateway: Any) -> KamuConfig:
     g = {"cli": {"enabled": True}, "max_tool_calls": 8, "request_timeout": 30, "tool_timeout": 5, **gateway}
     data: dict[str, Any] = {
         "model": {"backend": "llama-swap", "id": "fake-model", "base_url": model_url, "context_window": 32768},
@@ -103,6 +103,7 @@ def cfg_for(model_url: str, mcp_url: str | None, **gateway: Any) -> KamuConfig:
                 "status_tool": "list_accounts",
             }
         ]
+    data.update(cfg_extra or {})
     return KamuConfig.model_validate(data)
 
 
@@ -116,6 +117,8 @@ async def harness(
     mcp: bool = True,
     mcp_url: str | None = None,
     state_dir: Path | None = None,
+    cfg_extra: dict[str, Any] | None = None,
+    providers_extra: dict[str, Any] | None = None,
     **gateway: Any,
 ) -> AsyncIterator[H]:
     tmp.mkdir(parents=True, exist_ok=True)
@@ -134,7 +137,7 @@ async def harness(
         if mcp and url is None:
             app, _ = build_http_app(TOKEN, st)
             url = (await stack.enter_async_context(serve(app))) + "/mcp"
-        cfg = cfg_for(model_url, url, **gateway)
+        cfg = cfg_for(model_url, url, cfg_extra, **gateway)
         rt = RuntimePaths(
             state_dir=state_dir or tmp / "state",
             main_socket=str(tmp / "g.sock"),
@@ -146,6 +149,7 @@ async def harness(
         )
         (tmp / "policy.json").write_text(json.dumps(policy or POLICY))
         gw = build_gateway(cfg, rt, policy=Policy.model_validate(policy or POLICY))
+        gw.registry.providers.update(providers_extra or {})
         ready = asyncio.Event()
         stop = asyncio.Event()
         task = asyncio.create_task(run(gw, rt, ready=ready, stop=stop))

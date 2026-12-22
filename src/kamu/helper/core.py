@@ -11,7 +11,7 @@ app socket (members of users.app_group, every change signed by a paired device):
 
 It never runs a shell, never takes a path or a command from a request, and
 renders generated files itself from root-owned templates. config-apply
-refuses changes to [paths], [users], [services], [helper] and the model
+refuses changes to [paths], [users], [services], [helper], web access and the model
 unit's device list: those decide where root writes and what runs as whom,
 so they change only through the installer, run with sudo.
 """
@@ -49,6 +49,7 @@ log = logging.getLogger("kamu.helper")
 MAX_CONFIG_BYTES = 256 * 1024
 NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 LOCKED_SECTIONS = ("paths", "users", "services", "helper")
+WEB_LOCKED = ("enabled", "user", "socket", "dns_servers", "search_provider", "search_credential")
 
 
 class HelperError(Exception):
@@ -84,6 +85,11 @@ def locked_changes(cur: KamuConfig, new: KamuConfig) -> list[str]:
         out.append("units.model.device_allow can't be changed here (use the installer)")
     if a["firewall"]["table"] != b["firewall"]["table"]:
         out.append("firewall.table can't be changed here (use the installer)")
+    # Whether an internet-facing unit exists, which user it runs as, where it
+    # listens, which DNS servers it may reach and which credential it loads.
+    for key in WEB_LOCKED:
+        if a["web"][key] != b["web"][key]:
+            out.append(f"web.{key} can't be changed here (use the installer)")
     return out
 
 

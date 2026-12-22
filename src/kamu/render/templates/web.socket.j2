@@ -1,0 +1,16 @@
+# {{ header }}
+# kamu {{ version }}
+[Unit]
+Description=Kamu web tools socket (only the gateway may connect)
+
+[Socket]
+ListenStream={{ web.socket }}
+SocketUser={{ web.user }}
+SocketGroup={{ u.gateway }}
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+Service={{ s.web_unit }}
+
+[Install]
+WantedBy=sockets.target

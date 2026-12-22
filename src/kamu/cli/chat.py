@@ -289,12 +289,14 @@ class PlainUI:
         lines += ["│ " + clean(line) for line in str(args.get("body", "")).splitlines()]
         lines.append(self._c("bold", "└" + "─" * 59))
         if msg.get("tainted"):
-            lines.append("  ! This may have been influenced by untrusted content (e.g. an email).")
+            lines.append("  ! This may have been influenced by untrusted content (an email or a web page).")
         self.out("\n".join(lines) + "\n")
 
     def approval(self, msg: dict[str, Any]) -> None:
         taint = (
-            "\n  ! This may have been influenced by untrusted content (e.g. an email)." if msg.get("tainted") else ""
+            "\n  ! This may have been influenced by untrusted content (an email or a web page)."
+            if msg.get("tainted")
+            else ""
         )
         self.out(
             self._c(

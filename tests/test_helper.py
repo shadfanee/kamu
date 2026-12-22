@@ -371,3 +371,14 @@ async def test_ctl_through_helper(env: Any) -> None:
     finally:
         for s in servers:
             s.close()
+
+
+def test_locked_changes_for_web(env: Any) -> None:
+    h, *_ = env
+    cur = h.cfg()
+    on = cur.model_copy(update={"web": cur.web.model_copy(update={"enabled": True})})
+    assert locked_changes(cur, on) == ["web.enabled can't be changed here (use the installer)"]
+    other_user = on.model_copy(update={"web": on.web.model_copy(update={"user": "nobody2"})})
+    assert locked_changes(on, other_user) == ["web.user can't be changed here (use the installer)"]
+    limits = on.model_copy(update={"web": on.web.model_copy(update={"max_results": 3, "searches_per_day": 50})})
+    assert locked_changes(on, limits) == []

@@ -2,13 +2,20 @@
 
 The model only asks. Nothing in the model's output can change a decision:
 the inputs are the policy (root-owned), the registry (filtered by the policy),
-the Stop flag and the conversation's taint.
+the Stop flag and the conversation's labels (taint, private data, known URLs).
+
+Egress: a tool the policy marks ``egress`` sends its arguments off the machine.
+A Read-tier egress tool runs freely only while the conversation holds no
+private data, and (with ``url_argument``) only for a URL the user typed or an
+earlier egress result contained. Otherwise it needs approval like an Act tool,
+so the model can never quietly carry mail into a search query or a URL.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -32,6 +39,8 @@ class Decision:
     reason: str
     tier: Tier
     arguments: dict[str, Any] | None = None
+    # Set when a Read-tier egress call was raised to approval: why, in words for the user.
+    escalated: str | None = None
 
 
 MAX_ARG_BYTES = 64_000
@@ -71,6 +80,8 @@ def decide(
     raw_arguments: str,
     stopped: bool,
     tainted: bool,
+    private: bool = False,
+    url_known: Callable[[str], bool] | None = None,
 ) -> Decision:
     if stopped:
         return Decision(Verdict.REFUSE, "tools are stopped", Tier.NEVER)
@@ -86,6 +97,9 @@ def decide(
     if err:
         return Decision(Verdict.REFUSE, err, tier)
     if tier is Tier.READ:
+        why = _egress_escalation(policy, qualified, args, private, url_known)
+        if why is not None:
+            return Decision(Verdict.NEEDS_APPROVAL, f"egress: {why}", tier, args, escalated=why)
         return Decision(Verdict.RUN, "read tier", tier, args)
     if tier is Tier.DRAFT:
         if spec.kind != "builtin":
@@ -96,6 +110,25 @@ def decide(
         # no exceptions, ever; today there are no exceptions at all.
         return Decision(Verdict.NEEDS_APPROVAL, "act tier" + (" (tainted)" if tainted else ""), tier, args)
     return Decision(Verdict.REFUSE, "unknown tier", Tier.NEVER)
+
+
+def _egress_escalation(
+    policy: Policy,
+    qualified: str,
+    args: dict[str, Any],
+    private: bool,
+    url_known: Callable[[str], bool] | None,
+) -> str | None:
+    rule = policy.rule(qualified)
+    if rule is None or not rule.egress:
+        return None
+    if private:
+        return "this conversation contains your private data (such as email)"
+    if rule.url_argument is not None:
+        url = args.get(rule.url_argument)
+        if not isinstance(url, str) or url_known is None or not url_known(url):
+            return "this web address did not come from you or from search results"
+    return None
 
 
 # ---- wrapping tool output for the model --------------------------------------

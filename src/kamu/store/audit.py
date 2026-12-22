@@ -63,6 +63,8 @@ FIELDS = frozenset(
         "chars",
         "model_state",
         "tainted",
+        "private",
+        "host",
         "detail",
         "server",
         "content",

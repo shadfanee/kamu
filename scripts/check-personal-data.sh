@@ -22,15 +22,16 @@ trap 'rm -f "$patterns"' EXIT
 cat >"$patterns" <<'PAT'
 /home/[a-z_][a-z0-9_-]*
 /Users/[A-Za-z][A-Za-z0-9_-]*
-(^|[^0-9])192\.168\.[0-9]+\.[0-9]+
-(^|[^0-9.])10\.[0-9]+\.[0-9]+\.[0-9]+([^0-9]|$)
-(^|[^0-9.])172\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+
+(^|[^0-9])192\.168\.[0-9]+\.([0-9]*[1-9][0-9]*|0([^/0-9]|$))
+(^|[^0-9.])10\.[0-9]+\.[0-9]+\.([0-9]*[1-9][0-9]*|0([^/0-9]|$))([^0-9]|$)
+(^|[^0-9.])172\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.([0-9]*[1-9][0-9]*|0([^/0-9]|$))
 [A-Za-z0-9._%+-]+@(gmail|outlook|hotmail|yahoo|icloud|proton|protonmail|live)\.[a-z.]+
 PAT
 local_file="$(git rev-parse --git-dir)/kamu-personal-patterns"
 if [[ -f "$local_file" ]]; then grep -v '^\s*\(#\|$\)' "$local_file" >>"$patterns" || true; fi
 if [[ -n "${KAMU_PERSONAL_PATTERNS:-}" ]]; then printf '%s\n' "$KAMU_PERSONAL_PATTERNS" | grep -v '^\s*$' >>"$patterns" || true; fi
 
+# Subnets written as x.x.x.0/NN (firewall blocklists) are generic and not flagged.
 # Files allowed to mention the generic patterns (this script documents them).
 exclude=':(exclude)scripts/check-personal-data.sh'
 

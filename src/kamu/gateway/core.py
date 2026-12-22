@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ValidationError
 
@@ -27,12 +28,13 @@ from kamu.backends.base import Finished, ModelBackend, ModelError, ModelState, R
 from kamu.config.policy import Policy, Tier
 from kamu.config.schema import KamuConfig
 from kamu.policy.engine import Verdict, decide, wrap_error, wrap_result
+from kamu.policy.urls import extract_urls, extract_user_urls, url_hash
 from kamu.protocol import messages as m
 from kamu.protocol.canonical import action_hash
 from kamu.store.audit import AuditLog
 from kamu.store.state import StateStore, StoredApproval, estimate_tokens
 from kamu.tools.base import ToolResult, ToolSpec
-from kamu.tools.builtin import draft_summary
+from kamu.tools.builtin import draft_summary, today_note
 from kamu.tools.registry import Registry
 
 log = logging.getLogger("kamu.gateway")
@@ -106,6 +108,8 @@ class Gateway:
     model_state: ModelState = "unknown"
     model_override: ModelState | None = None
     status_cache: dict[str, StatusCache] = field(default_factory=dict)
+    # Replies waiting in-turn for an approval decision: approval_id -> future of the tool result text.
+    waiters: dict[str, asyncio.Future[str]] = field(default_factory=dict)
     _gen_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _bg: list[asyncio.Task[None]] = field(default_factory=list)
     _tasks: set[asyncio.Task[None]] = field(default_factory=set)
@@ -504,8 +508,10 @@ class Gateway:
         offered = [] if self.state.stopped else self.registry.offered(self._toolset_for(conn))
         offered_names = {s.qualified for s in offered}
         tools_json = [s.openai() for s in offered]
-        system = {"role": "system", "content": self.system_prompt}
-        base_cost = estimate_tokens(len(self.system_prompt) + len(json.dumps(tools_json)))
+        prompt = self._system_prompt(offered_names)
+        system = {"role": "system", "content": prompt}
+        base_cost = estimate_tokens(len(prompt) + len(json.dumps(tools_json)))
+        self._remember_urls(conv, extract_user_urls(msg.text))
         fixed_cost = base_cost + estimate_tokens(len(msg.text))
         budget = max(0, self.cfg.context_max_tokens - fixed_cost)
         history = self.state.context(conv, budget, self.cfg.context.max_turns, self.cfg.context.max_age_days)
@@ -513,42 +519,63 @@ class Gateway:
         calls_used = 0
         cap_hit = False
 
-        async with self._gen_lock:
-            while True:
+        while True:
+            # One generation at a time; the lock is not held while tools run or
+            # while a reply waits for an approval.
+            async with self._gen_lock:
                 text, fin = await self._generate(
                     conn, mid, [system, *history, *exchange], [] if cap_hit else tools_json
                 )
-                assistant: dict[str, Any] = {"role": "assistant", "content": text or None}
-                calls = [] if cap_hit else fin.tool_calls
-                if calls:
-                    assistant["tool_calls"] = [
-                        {"id": c.id, "type": "function", "function": {"name": c.name[:128], "arguments": c.arguments}}
-                        for c in calls
-                    ]
-                exchange.append(assistant)
-                if not calls:
-                    break
-                for call in calls:
-                    if calls_used >= g.max_tool_calls:
-                        cap_hit = True
-                        result = wrap_error(
-                            None, f"tool call limit reached ({g.max_tool_calls}); answer with what you have"
-                        )
-                        self.audit.record("tool_cap", conversation_id=conv, message_id=mid, count=calls_used)
-                    else:
-                        calls_used += 1
-                        result = await self._execute(conn, msg, call, offered_names)
-                    exchange.append({"role": "tool", "tool_call_id": call.id, "content": result})
-                if cap_hit:
-                    # One last turn without tools so the model can answer from what it has.
-                    continue
+            assistant: dict[str, Any] = {"role": "assistant", "content": text or None}
+            calls = [] if cap_hit else fin.tool_calls
+            if calls:
+                assistant["tool_calls"] = [
+                    {"id": c.id, "type": "function", "function": {"name": c.name[:128], "arguments": c.arguments}}
+                    for c in calls
+                ]
+            exchange.append(assistant)
+            if not calls:
+                break
+            for call in calls:
+                if calls_used >= g.max_tool_calls:
+                    cap_hit = True
+                    result = wrap_error(
+                        None, f"tool call limit reached ({g.max_tool_calls}); answer with what you have"
+                    )
+                    self.audit.record("tool_cap", conversation_id=conv, message_id=mid, count=calls_used)
+                else:
+                    calls_used += 1
+                    result = await self._execute(conn, msg, call, offered_names)
+                exchange.append({"role": "tool", "tool_call_id": call.id, "content": result})
             if cap_hit:
-                note = f"\n\n[Kamu stopped after {g.max_tool_calls} tool calls.]"
-                self._send(conn, m.Token(message_id=mid, text=note))
-                exchange[-1]["content"] = (exchange[-1].get("content") or "") + note
+                # One last turn without tools so the model can answer from what it has.
+                continue
+        if cap_hit:
+            note = f"\n\n[Kamu stopped after {g.max_tool_calls} tool calls.]"
+            self._send(conn, m.Token(message_id=mid, text=note))
+            exchange[-1]["content"] = (exchange[-1].get("content") or "") + note
         self.state.append_exchange(conv, exchange)
         carried = history + exchange
         return base_cost + estimate_tokens(sum(len(json.dumps(x, ensure_ascii=False)) for x in carried))
+
+    def _system_prompt(self, offered: set[str]) -> str:
+        if not self.cfg.locale.date_in_prompt:
+            return self.system_prompt
+        note = today_note(self.cfg.locale, self.clock, "kamu.current_time" in offered)
+        return f"{self.system_prompt.rstrip()}\n\n{note}\n"
+
+    def _remember_urls(self, conv: str | None, urls: list[str]) -> None:
+        if conv is None or not urls:
+            return
+        hashes = [h for u in urls if (h := url_hash(u)) is not None]
+        self.state.add_url_hashes(conv, hashes)
+
+    def _url_known(self, conv: str) -> Callable[[str], bool]:
+        def known(url: str) -> bool:
+            h = url_hash(url)
+            return h is not None and self.state.knows_url_hash(conv, h)
+
+        return known
 
     async def _generate(
         self, conn: Conn, mid: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
@@ -578,6 +605,7 @@ class Gateway:
         conv, mid = msg.conversation_id, msg.message_id
         q, spec = self.registry.resolve(call.name)
         tainted = self.state.is_tainted(conv)
+        private = self.state.is_private(conv)
         d = decide(
             policy=self.policy,
             qualified=q,
@@ -586,6 +614,8 @@ class Gateway:
             raw_arguments=call.arguments,
             stopped=self.state.stopped,
             tainted=tainted,
+            private=private,
+            url_known=self._url_known(conv),
         )
         tool_label = q if q else f"invalid:{_sha(call.name)[:12]}"
         preview = (json.dumps(d.arguments, ensure_ascii=False) if d.arguments is not None else call.arguments)[:300]
@@ -603,6 +633,7 @@ class Gateway:
             reason=d.reason[:200],
             args_sha256=_sha(call.arguments),
             tainted=tainted,
+            private=private or None,
         )
         if d.verdict is Verdict.REFUSE or spec is None or d.arguments is None:
             event("refused", detail=d.reason[:200])
@@ -612,7 +643,10 @@ class Gateway:
             return self._draft(conn, msg, spec, d.arguments, tainted)
         if d.verdict is Verdict.NEEDS_APPROVAL:
             event("approval")
-            return self._request_approval(conn, msg, spec, d.arguments, tainted)
+            approval_id, text = self._request_approval(conn, msg, spec, d.arguments, tainted, d.escalated)
+            if approval_id is None or self.cfg.gateway.approval_wait <= 0:
+                return text
+            return await self._await_decision(approval_id, spec, text)
         event("run")
         result = await self._call(spec, d.arguments, conv, mid, d.tier)
         event("done", ok=result.ok, detail=None if result.ok else (result.error_code or "error"))
@@ -624,6 +658,8 @@ class Gateway:
         provider = self.registry.providers.get(spec.server)
         if provider is None:
             return ToolResult(False, "tool server not configured", error_code="unavailable")
+        rule = self.policy.rule(spec.qualified)
+        egress = bool(rule and rule.egress)
         t0 = time.monotonic()
         task = asyncio.create_task(provider.call(spec.name, args, self.cfg.gateway.tool_timeout))
         self.tool_tasks.add(task)
@@ -648,18 +684,65 @@ class Gateway:
             tier=tier.value,
             outcome="ok" if result.ok else (result.error_code or "error"),
             duration_ms=(time.monotonic() - t0) * 1000,
-            args=json.dumps(args, ensure_ascii=False)[:4000] if tier is Tier.ACT else None,
+            # What leaves the machine is always recorded: Act calls and egress calls.
+            args=json.dumps(args, ensure_ascii=False)[:4000] if tier is Tier.ACT or egress else None,
+            host=self._egress_host(spec.qualified, args),
             args_sha256=_sha(json.dumps(args, sort_keys=True)),
             chars=len(result.text),
             content=result.text[:2000],
         )
         return result
 
+    def _egress_host(self, qualified: str, args: dict[str, Any]) -> str | None:
+        rule = self.policy.rule(qualified)
+        if rule is None or rule.url_argument is None:
+            return None
+        url = args.get(rule.url_argument)
+        if not isinstance(url, str):
+            return None
+        with contextlib.suppress(ValueError):
+            return (urlsplit(url).hostname or "")[:255] or None
+        return None
+
+    async def _await_decision(self, approval_id: str, spec: ToolSpec, pending_text: str) -> str:
+        """Wait (bounded) for the user to decide, so the reply can go on with the result."""
+        fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self.waiters[approval_id] = fut
+        try:
+            async with asyncio.timeout(self.cfg.gateway.approval_wait):
+                return await asyncio.shield(fut)
+        except TimeoutError:
+            return wrap_result(
+                spec.qualified,
+                f"The user has not decided yet (request {approval_id}). It has NOT run. "
+                "Tell the user it is waiting for their approval; if they approve it later, the result "
+                "will be added to this conversation.",
+                untrusted=False,
+                limit=1000,
+            )
+        finally:
+            self.waiters.pop(approval_id, None)
+
+    def _deliver(self, stored: StoredApproval, model_text: str, note: str) -> None:
+        """Hand an approval's outcome to the reply waiting for it, or add it to the conversation."""
+        fut = self.waiters.pop(stored.approval_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result(model_text)
+            return
+        self._note(stored, note)
+
     def _wrap(self, spec: ToolSpec, result: ToolResult, conv: str | None) -> str:
         rule = self.policy.tools.get(spec.qualified)
         limit = (
             rule.max_result_chars if rule and rule.max_result_chars else None
         ) or self.cfg.gateway.tool_result_max_chars
+        if conv is not None and rule is not None and result.ok and result.text:
+            if rule.private and not self.state.is_private(conv):
+                self.state.mark_private(conv)
+                self.audit.record("private", conversation_id=conv, tool=spec.qualified)
+            if rule.egress:
+                # Links in search results and fetched pages may be opened without asking.
+                self._remember_urls(conv, extract_urls(result.text))
         if spec.untrusted and result.text and result.error_code not in ("timeout", "unavailable", "stopped"):
             if conv is not None and not self.state.is_tainted(conv):
                 self.state.mark_tainted(conv)
@@ -717,19 +800,25 @@ class Gateway:
         )
 
     def _request_approval(
-        self, conn: Conn, msg: m.UserMessage, spec: ToolSpec, args: dict[str, Any], tainted: bool
-    ) -> str:
+        self,
+        conn: Conn,
+        msg: m.UserMessage,
+        spec: ToolSpec,
+        args: dict[str, Any],
+        tainted: bool,
+        escalated: str | None = None,
+    ) -> tuple[str | None, str]:
         approval_id = "apr_" + secrets.token_hex(8)
         action = {"tool": spec.qualified, "arguments": args}
         try:
             h = action_hash(action)
         except ValueError:
-            return wrap_error(
+            return None, wrap_error(
                 spec.qualified, "refused: arguments can't be approved (use strings instead of decimal numbers)"
             )
         now = self.clock()
         expires = int(now) + self.cfg.gateway.approval_ttl
-        summary = f"Run {spec.qualified}"
+        summary = f"Send to the internet with {spec.qualified}: {escalated}" if escalated else f"Run {spec.qualified}"
         self.state.add_approval(
             StoredApproval(
                 approval_id,
@@ -755,6 +844,7 @@ class Gateway:
             args=json.dumps(args, ensure_ascii=False)[:4000],
             args_sha256=h,
             tainted=tainted,
+            reason=escalated,
         )
         self.broadcast(
             m.ApprovalRequest(
@@ -769,7 +859,7 @@ class Gateway:
             ),
             also=conn,
         )
-        return wrap_result(
+        return approval_id, wrap_result(
             spec.qualified,
             f"This action needs the user's approval (request {approval_id}). It has NOT run. "
             "Tell the user it is waiting for their approval.",
@@ -844,8 +934,11 @@ class Gateway:
             peer_uid=conn.peer_uid,
         )
         if decision == "deny":
-            self._note(
-                stored, f"[Kamu: the user denied the request to run {stored.action.get('tool')}. It did not run.]"
+            tool = str(stored.action.get("tool"))
+            self._deliver(
+                stored,
+                wrap_error(tool, "the user denied this request. It did not run; do not try it again."),
+                f"[Kamu: the user denied the request to run {tool}. It did not run.]",
             )
             self.broadcast(m.Notify(kind="action_denied", ref_id=stored.approval_id))
             return
@@ -871,20 +964,25 @@ class Gateway:
         why = None
         if self.state.stopped:
             why = "tools are stopped"
-        elif self.policy.tier_of(q) is not Tier.ACT or spec is None:
+        elif self.policy.tier_of(q) not in (Tier.ACT, Tier.READ) or spec is None:
+            # Read is here for egress calls that were raised to approval.
             why = "the tool is no longer allowed"
         elif not isinstance(args, dict):
             why = "invalid stored action"
         if why is not None or spec is None or not isinstance(args, dict):
             self.state.set_approval_state(stored.approval_id, "failed")
             self.audit.record("approved_action_blocked", approval_id=stored.approval_id, tool=q, reason=why)
-            self._note(stored, f"[Kamu: the approved action {q} did not run: {why}.]")
+            self._deliver(
+                stored,
+                wrap_error(q, f"approved, but it did not run: {why}"),
+                f"[Kamu: the approved action {q} did not run: {why}.]",
+            )
             self.broadcast(m.Notify(kind="action_failed", ref_id=stored.approval_id))
             return
         result = await self._call(spec, args, stored.conversation_id, stored.message_id, Tier.ACT)
         self.state.set_approval_state(stored.approval_id, "done" if result.ok else "failed")
         wrapped = self._wrap(spec, result, stored.conversation_id)
-        self._note(stored, f"[Kamu: the approved action {q} ran. Result:]\n{wrapped}")
+        self._deliver(stored, wrapped, f"[Kamu: the approved action {q} ran. Result:]\n{wrapped}")
         self.broadcast(m.Notify(kind="action_done" if result.ok else "action_failed", ref_id=stored.approval_id))
 
     def _note(self, stored: StoredApproval, text: str) -> None:

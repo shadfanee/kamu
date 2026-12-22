@@ -76,7 +76,7 @@ def _context(cfg: KamuConfig) -> dict[str, object]:
     host, _ = parse_hostport(n.llama_swap_listen)
     server_host = "::1" if ":" in host else "127.0.0.1"
     credentials = sorted(
-        {m.bearer_credential for m in cfg.mcp if m.bearer_credential}
+        {m.bearer_credential for m in cfg.mcp_servers if m.bearer_credential}
         | ({cfg.model.api_key_credential} if cfg.model.api_key_credential else set())
     )
 
@@ -130,6 +130,10 @@ def _context(cfg: KamuConfig) -> dict[str, object]:
         "units": cfg.units,
         "helper": cfg.helper,
         "gateway": cfg.gateway,
+        "web": cfg.web if cfg.web.enabled else None,
+        "web_dns": [f"{a}/{32 if ':' not in a else 128}" for a in cfg.web.dns_servers],
+        "web_dns4": [a for a in cfg.web.dns_servers if ":" not in a],
+        "web_dns6": [a for a in cfg.web.dns_servers if ":" in a],
     }
 
 
@@ -178,6 +182,19 @@ def render_bundle(cfg: KamuConfig, template_dir: str | None = None) -> list[Rend
     out.append(RenderedFile(_unit_dir(cfg, s.helper_admin_socket_unit), r("helper-admin.socket.j2"), 0o644, "systemd"))
     if cfg.helper.app_enabled:
         out.append(RenderedFile(_unit_dir(cfg, s.helper_app_socket_unit), r("helper-app.socket.j2"), 0o644, "systemd"))
+    if cfg.web.enabled:
+        out.append(
+            RenderedFile(
+                _unit_dir(cfg, s.web_socket_unit),
+                r("web.socket.j2"),
+                0o644,
+                "systemd",
+                restart=(s.web_socket_unit, s.web_unit),
+            )
+        )
+        out.append(
+            RenderedFile(_unit_dir(cfg, s.web_unit), r("web.service.j2"), 0o644, "systemd", restart=(s.web_unit,))
+        )
     if cfg.firewall.enabled:
         out.append(RenderedFile(p.nftables_file, r("nftables.nft.j2"), 0o644, "nftables", reload=(s.firewall_unit,)))
         out.append(

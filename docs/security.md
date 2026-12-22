@@ -36,6 +36,9 @@ Limits live in code and in the operating system, never in the prompt.
    `ProtectHome`, empty capability sets, syscall filters, and
    `IPAddressDeny=any` / `IPAddressAllow=localhost` so neither the gateway nor
    the model server can reach the internet.
+   With web access on, the one part that can is **kamu-web**, as its own user
+   with no access to kamu's data, reachable only through a socket the gateway
+   owns, and limited to HTTP(S) on public addresses ([web.md](web.md)).
 6. **Firewall guards.** An nftables table limits which local users can open
    TCP connections to the model server and to configured services (for
    example a mail MCP server), matched by socket owner (`meta skuid`) before
@@ -60,9 +63,13 @@ Limits live in code and in the operating system, never in the prompt.
   gateway talks to, the tool policy and the firewall guards. Only add people
   you trust with your assistant's configuration.
 * **Read tools can leak.** A Read tool's output goes to the model, and the
-  model's reply goes to you. Kamu has no outbound channel for the model in
-  this design (no Act tools without approval, no network for the gateway
-  other than loopback), so the leak path is the reply itself.
+  model's reply goes to you. Without web access, Kamu gives the model no
+  outbound channel (no Act tools without approval, no network for the gateway
+  other than loopback), so the leak path is the reply itself. Web tools are an
+  outbound channel. That is why egress calls need approval once private data
+  is in the conversation, and why a fetch of a URL the model made up needs
+  approval ([web.md](web.md)). Clients must not load images or links in
+  replies automatically.
 * **Draft text is model output.** Read it before you send it anywhere.
 * **The firewall guards local users only.** Rules match connections from this
   machine. They don't replace binding services to loopback.

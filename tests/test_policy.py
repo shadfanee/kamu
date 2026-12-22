@@ -15,8 +15,10 @@ def test_example_policy() -> None:
     assert p.tier_of("mail.list_accounts") is Tier.READ
     assert p.tier_of("kamu.draft_reply") is Tier.DRAFT
     assert p.tier_of("mail.send_message") is Tier.NEVER
-    assert p.toolset("default") == ("mail.list_accounts", "mail.recent_messages", "kamu.draft_reply")
+    assert p.toolset("default")[:3] == ("mail.list_accounts", "mail.recent_messages", "kamu.draft_reply")
     assert p.tools["mail.recent_messages"].max_result_chars == 8000
+    assert p.tools["mail.recent_messages"].private
+    assert p.tools["web.fetch"].egress and p.tools["web.fetch"].url_argument == "url"
     cfg = load_config(EXAMPLES / "kamu.example.toml")
     assert check_policy_against_config(cfg, p) == []
 
@@ -64,9 +66,9 @@ def test_policy_file_error(tmp_path: Path) -> None:
 
 def test_policy_names_unknown_server() -> None:
     cfg = load_config(EXAMPLES / "kamu.example.toml")
-    p = Policy.model_validate({"tools": {"web.fetch": {"tier": "read"}, "web.post": {"tier": "never"}}})
+    p = Policy.model_validate({"tools": {"files.read": {"tier": "read"}, "files.write": {"tier": "never"}}})
     problems = check_policy_against_config(cfg, p)
-    assert problems == ["policy tool 'web.fetch': no MCP server named 'web' in kamu.toml"]
+    assert problems == ["policy tool 'files.read': no MCP server named 'files' in kamu.toml"]
 
 
 def test_model_names_roundtrip() -> None:

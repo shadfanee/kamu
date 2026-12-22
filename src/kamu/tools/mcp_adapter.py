@@ -1,4 +1,4 @@
-"""MCP servers as tool providers (Streamable HTTP with a bearer token, or stdio).
+"""MCP servers as tool providers (Streamable HTTP over TCP or a Unix socket, or stdio).
 
 Each operation opens its own MCP session. That costs a handshake per call
 (milliseconds on loopback) but means a server restart, a dropped connection or
@@ -37,7 +37,10 @@ class McpProvider:
             return Client(StdioServerParameters(command=cmd[0], args=list(cmd[1:]))), None
         assert self.cfg.url is not None
         headers = {"Authorization": f"Bearer {self._token.reveal()}"} if self._token else {}
-        hc = httpx2.AsyncClient(headers=headers, timeout=httpx2.Timeout(self.cfg.timeout), trust_env=False)
+        transport = httpx2.AsyncHTTPTransport(uds=self.cfg.uds, trust_env=False) if self.cfg.uds else None
+        hc = httpx2.AsyncClient(
+            headers=headers, timeout=httpx2.Timeout(self.cfg.timeout), trust_env=False, transport=transport
+        )
         return Client(streamable_http_client(self.cfg.url, http_client=hc)), hc
 
     async def list_tools(self) -> list[ToolSpec]:

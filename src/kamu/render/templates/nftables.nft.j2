@@ -2,7 +2,8 @@
 # {{ header }}
 # kamu {{ version }}
 #
-# Restricts which local users may open new TCP connections to these ports.
+# Restricts which local users may open new TCP connections to these ports,
+# and (with [web] enabled) where the web tools' user may connect at all.
 # The rules run in the output hook before NAT (priority -150), so they match
 # the address the client asked for and also cover container addresses that a
 # published port forwards to. They apply to connections from this machine to
@@ -15,6 +16,21 @@ table inet {{ cfg.firewall.table }} {
 	chain output {
 		type filter hook output priority -150; policy accept;
 		ct state established,related accept
+{% if web %}
+
+		# kamu-web ({{ web.user }}): HTTP(S) to public addresses and DNS to the local
+		# resolver only. Nothing on this machine, the LAN, link-local or CGNAT.
+{% if web_dns4 %}
+		meta skuid "{{ web.user }}" ip daddr { {{ web_dns4 | join(', ') }} } meta l4proto { tcp, udp } th dport 53 accept
+{% endif %}
+{% if web_dns6 %}
+		meta skuid "{{ web.user }}" ip6 daddr { {{ web_dns6 | join(', ') }} } meta l4proto { tcp, udp } th dport 53 accept
+{% endif %}
+		meta skuid "{{ web.user }}" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } counter reject
+		meta skuid "{{ web.user }}" ip6 daddr { ::/127, ::ffff:0:0/96, 64:ff9b::/96, 2002::/16, fc00::/7, fe80::/10, fec0::/10, ff00::/8 } counter reject
+		meta skuid "{{ web.user }}" tcp dport { 80, 443 } accept
+		meta skuid "{{ web.user }}" counter reject
+{% endif %}
 {% for r in fw_rules %}
 
 		# {{ r.label }}

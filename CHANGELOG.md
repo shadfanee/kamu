@@ -5,6 +5,39 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
+### Added
+- Web access (optional, `[web]`): `kamu-web`, an MCP server with `web.search` and `web.fetch` (a page as readable text: no scripts, hidden text removed, links
+  listed). It runs as its own user (`web`), is reached only through a Unix socket owned by the
+  gateway's group, and is the only part of kamu that can reach the internet. kamu renders
+  `kamu-web.socket`, a hardened `kamu-web.service` (`IPAddressDeny=` for local and private
+  ranges, `SocketBindDeny=any`) and nftables rules for that user: DNS to the resolver, TCP
+  80/443 to public addresses, nothing else. kamu-web also checks every address it connects
+  to, including after redirects. See `docs/web.md`.
+- `web.search_provider`: `tavily` (default; works without an account in Tavily's keyless mode,
+  or with a free key), `brave` (needs a key) or `none`. Raw results only (no AI-written
+  answer); results are cached in memory for 20 minutes; a daily cap (`web.searches_per_day`).
+- Policy labels `private`, `egress` and `url_argument`. Once a `private` tool's output is in a
+  conversation, every Read-tier `egress` call needs approval (sticky, like taint). A fetch of
+  a URL that neither the user nor an earlier egress result supplied needs approval. The
+  approval shows the exact query or URL, and the audit log records the arguments and host of
+  every egress call. `kamu-ctl config check` warns about unlabelled web tools.
+- `gateway.approval_wait`: a reply can wait for the approval decision and then continue with
+  the result. Default 0 (the previous behaviour).
+- Built-in tools `kamu.current_time` and `kamu.location`, and `[locale]` (`timezone`,
+  `location`, `date_in_prompt`). By default the system prompt gets a line with today's date
+  (day precision, so the prompt cache stays valid).
+- MCP servers can be reached over a Unix socket (`[[mcp]] uds = "…"`).
+- `kamu-chat` says why a normally free web call needs approval.
+
+### Changed
+- The gateway's generation lock is no longer held while tools run or while a reply waits for an
+  approval.
+- The helper's `config apply` refuses changes to `web.enabled`, `web.user`, `web.socket`,
+  `web.dns_servers`, `web.search_provider` and `web.search_credential` (installer only).
+- State database: new `private` column and `urls` table, added automatically on start.
+
 ## [0.2.1] - 2026-12-21
 
 ### Fixed

@@ -13,6 +13,15 @@
 #   never - never offered and cannot be unlocked. List dangerous tools explicitly
 #           as never: kamu then warns loudly if a server offers them.
 #
+# Labels, for tools that touch the outside world (see docs/web.md):
+#   private = true   the tool returns your personal data (mail, files). Once a
+#                    conversation has some, every egress tool asks first.
+#   egress = true    calling the tool sends its arguments off this machine
+#                    (a web search, a page fetch).
+#   url_argument     egress tools only: the argument holding a URL. The call
+#                    runs without asking only for a URL you typed or one that an
+#                    earlier search result or page contained.
+#
 # The gateway must be able to read this file but not write it.
 
 version = 1
@@ -22,8 +31,26 @@ tier = "read"
 
 [tools."mail.recent_messages"]
 tier = "read"
+private = true
 # Optional: a smaller limit than gateway.tool_result_max_chars for this tool.
 max_result_chars = 8000
+
+# Built-in: the current date and time, and your location from [locale].
+[tools."kamu.current_time"]
+tier = "read"
+
+[tools."kamu.location"]
+tier = "read"
+
+# kamu-web, when [web] is enabled in kamu.toml.
+[tools."web.search"]
+tier = "read"
+egress = true
+
+[tools."web.fetch"]
+tier = "read"
+egress = true
+url_argument = "url"
 
 [tools."kamu.draft_reply"]
 tier = "draft"
@@ -35,4 +62,12 @@ tier = "never"
 # gateway.toolset / gateway.cli_toolset pick one per socket. Without a
 # [toolsets] table, "default" is every non-never tool above.
 [toolsets]
-default = ["mail.list_accounts", "mail.recent_messages", "kamu.draft_reply"]
+default = [
+  "mail.list_accounts",
+  "mail.recent_messages",
+  "kamu.draft_reply",
+  "kamu.current_time",
+  "kamu.location",
+  "web.search",
+  "web.fetch",
+]

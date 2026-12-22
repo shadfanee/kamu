@@ -8,6 +8,10 @@ After={{ s.gateway_socket_unit }}{% if gateway.cli.enabled %} {{ s.cli_socket_un
 {% if gateway.cli.enabled %}
 Wants={{ s.cli_socket_unit }}
 {% endif %}
+{% if web %}
+Wants={{ s.web_socket_unit }}
+After={{ s.web_socket_unit }}
+{% endif %}
 
 [Service]
 Type=simple

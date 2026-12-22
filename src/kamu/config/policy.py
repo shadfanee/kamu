@@ -22,12 +22,36 @@ class Tier(StrEnum):
     NEVER = "never"
 
 
+_ARG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+
 class ToolRule(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     tier: Tier
     # Optional override of gateway.tool_result_max_chars for this tool.
     max_result_chars: Annotated[int, Field(ge=256, le=1_000_000)] | None = None
+    # The tool returns the user's private data (mail, files...). Once a
+    # conversation has some, every egress tool needs approval (sticky).
+    private: bool = False
+    # Calling the tool sends its arguments off this machine (a web search, a
+    # page fetch). Read-tier egress tools ask first in a private conversation.
+    egress: bool = False
+    # Egress tools only: the argument holding a URL. The call runs without
+    # asking only if that exact URL came from the user or from an earlier egress
+    # tool's result; any other URL (one the model made up) needs approval.
+    url_argument: str | None = None
+
+    @model_validator(mode="after")
+    def _egress(self) -> ToolRule:
+        if self.url_argument is not None:
+            if not self.egress:
+                raise ValueError("url_argument is only for egress tools (set egress = true)")
+            if not _ARG_RE.fullmatch(self.url_argument):
+                raise ValueError(f"url_argument {self.url_argument!r} is not a valid argument name")
+        if self.egress and self.tier is Tier.DRAFT:
+            raise ValueError("a Draft-tier tool cannot be egress")
+        return self
 
 
 class Policy(BaseModel):
@@ -70,6 +94,9 @@ class Policy(BaseModel):
                 if rule.tier is Tier.NEVER:
                     raise ValueError(f"toolset {ts!r} lists {m!r}, which is Never")
         return self
+
+    def rule(self, qualified: str) -> ToolRule | None:
+        return self.tools.get(qualified)
 
     def tier_of(self, qualified: str) -> Tier:
         rule = self.tools.get(qualified)

@@ -91,6 +91,10 @@ show_reasoning = false
 log_content = false
 # Approval requests expire after this many seconds (default 300).
 approval_ttl = 300
+# Seconds a reply waits for you to decide an approval, then goes on with the
+# result (like Claude Code). 0 = don't wait: the reply ends and an approved
+# action's result is added to the conversation later (default 0).
+approval_wait = 240
 # Allowed difference between a device's signature timestamp and this clock (default 120).
 approval_clock_skew = 120
 # Toolset (from the policy) offered on the main socket and the CLI socket.
@@ -115,6 +119,47 @@ max_tokens = 0
 reserve_tokens = 8192
 # Hard cap on stored turns per conversation (default 200).
 max_turns = 200
+
+[locale]
+# For kamu.current_time, kamu.location and the date line in the system prompt.
+# IANA time zone. Default: the machine's time zone.
+# timezone = "Europe/Berlin"
+# Your approximate location, in your own words. Keep it coarse (a city): the
+# model may put it in web searches. Default: unset.
+# location = "Berlin, Germany"
+# Add today's date (and the location) to the system prompt. Day precision, so
+# the model server's prompt cache stays valid all day (default true).
+date_in_prompt = true
+
+[web]
+# kamu-web: web search and page fetch, as the tools "web.search" and
+# "web.fetch". It runs as its own user behind a Unix socket only the gateway
+# can open; the firewall lets that user reach HTTP(S) on public addresses and
+# DNS through the local resolver, nothing else. See docs/web.md. Default: false.
+enabled = true
+# Its system user. kamu never creates it; your deployment scripts do (default "web").
+user = "web"
+socket = "/run/kamu-web/web.sock"
+# Search API (default "tavily"):
+#   "tavily"  works without an account (Tavily's keyless mode, rate-limited per
+#             IP address); a free API key raises the limits.
+#   "brave"   Brave Search API; needs a key.
+#   "none"    no search, only web.fetch.
+search_provider = "tavily"
+# The API key, as a systemd credential for the web unit only (not the gateway).
+# Optional for tavily, required for brave. Default: unset.
+# search_credential = "search-api-key"
+# Results per search, at most (default 8), and searches per day (default 200).
+max_results = 8
+searches_per_day = 200
+# Page fetch limits: download size, text passed to the model, time.
+fetch_max_bytes = 2000000
+fetch_max_chars = 20000
+fetch_timeout = 15
+# The gateway's time limit for one call to kamu-web (default 30).
+timeout = 30
+# DNS servers kamu-web may query, port 53 only (default: systemd-resolved's stub).
+dns_servers = ["127.0.0.53"]
 
 [model]
 # "llama-swap" (reports asleep/waking/ready and can unload) or "openai"
@@ -230,6 +275,10 @@ memory_max = "16G"
 device_allow = ["/dev/kfd rw", "char-drm rw"]
 # Keep false for GPU runtimes that JIT-compile (ROCm, Vulkan).
 memory_deny_write_execute = false
+
+[units.web]
+memory_max = "512M"
+tasks_max = 64
 
 [units.helper]
 memory_max = "256M"

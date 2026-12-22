@@ -56,8 +56,8 @@ class RuntimePaths:
 
 
 def build_providers(cfg: KamuConfig, credentials_dir: str | None) -> dict[str, ToolProvider]:
-    providers: dict[str, ToolProvider] = {"kamu": BuiltinProvider()}
-    for srv in cfg.mcp:
+    providers: dict[str, ToolProvider] = {"kamu": BuiltinProvider(cfg.locale)}
+    for srv in cfg.mcp_servers:
         token = read_secret(srv.bearer_credential, credentials_dir) if srv.bearer_credential else None
         providers[srv.name] = McpProvider(srv, token)
     return providers

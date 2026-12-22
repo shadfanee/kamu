@@ -230,6 +230,10 @@ class Gateway(_Model):
     show_reasoning: bool = False
     log_content: bool = False
     approval_ttl: Annotated[int, Field(ge=30, le=3600)] = 300
+    # Seconds a reply waits for the user to decide an approval before going on
+    # without it. 0: don't wait (the reply ends; an approved action's result is
+    # added to the conversation later).
+    approval_wait: Annotated[int, Field(ge=0, le=3600)] = 0
     approval_clock_skew: Annotated[int, Field(ge=5, le=600)] = 120
     toolset: str = "default"
     cli_toolset: str | None = None
@@ -239,6 +243,84 @@ class Gateway(_Model):
     def _no_world(cls, v: str) -> str:
         if int(v, 8) & 0o007:
             raise ValueError("socket_mode must not grant access to 'other'")
+        return v
+
+    @model_validator(mode="after")
+    def _wait(self) -> Gateway:
+        if self.approval_wait > self.approval_ttl:
+            raise ValueError("gateway.approval_wait must not be longer than approval_ttl")
+        if self.approval_wait >= self.request_timeout:
+            raise ValueError("gateway.approval_wait must be shorter than request_timeout")
+        return self
+
+
+def _check_timezone(v: str) -> str:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    if not re.fullmatch(r"^[A-Za-z][A-Za-z0-9_+/-]{0,63}$", v):
+        raise ValueError(f"{v!r} is not a time zone name like 'Europe/Berlin'")
+    try:
+        ZoneInfo(v)
+    except (ZoneInfoNotFoundError, ValueError) as e:
+        raise ValueError(f"unknown time zone {v!r}") from e
+    return v
+
+
+class Locale(_Model):
+    """Where and when the user is, for kamu.current_time, kamu.location and the prompt."""
+
+    # IANA time zone, e.g. "Europe/Berlin". Unset: the machine's time zone.
+    timezone: Annotated[str, AfterValidator(_check_timezone)] | None = None
+    # Free text the operator chooses, e.g. "Berlin, Germany". Keep it
+    # coarse (a city): the model may put it in web searches.
+    location: Annotated[str, Field(min_length=1, max_length=120, pattern=r"^[^\x00-\x1f\x7f]+$")] | None = None
+    # Add today's date (and the location, if set) to the system prompt. Day
+    # precision only, so the model server's prompt cache stays valid all day.
+    date_in_prompt: bool = True
+
+
+class Web(_Model):
+    """kamu-web: the only component that reaches the internet (web search and page fetch).
+
+    It runs as its own user with no access to kamu's data, behind a Unix socket
+    only the gateway can open. The firewall lets that user reach HTTP(S) on
+    public addresses and DNS through the local resolver, and nothing else.
+    """
+
+    enabled: bool = False
+    user: Name = "web"
+    socket: SafePath = "/run/kamu-web/web.sock"
+    # Search API. "tavily" works without an account (keyless, rate-limited per IP
+    # address); a free key raises the limits. "brave" needs a key. "none": fetch only.
+    search_provider: Literal["tavily", "brave", "none"] = "tavily"
+    # The API key, as a systemd credential for the web unit only.
+    search_credential: CredName | None = None
+    max_results: Annotated[int, Field(ge=1, le=20)] = 8
+    searches_per_day: Annotated[int, Field(ge=1, le=100_000)] = 200
+    fetch_max_bytes: Annotated[int, Field(ge=10_000, le=20_000_000)] = 2_000_000
+    fetch_max_chars: Annotated[int, Field(ge=1000, le=200_000)] = 20_000
+    fetch_timeout: Annotated[float, Field(gt=0, le=120)] = 15
+    # Gateway-side timeout for one call to kamu-web.
+    timeout: Annotated[float, Field(gt=0, le=600)] = 30
+    # DNS servers kamu-web may query (port 53 only): the machine's resolver.
+    dns_servers: tuple[str, ...] = ("127.0.0.53",)
+
+    @model_validator(mode="after")
+    def _provider(self) -> Web:
+        if self.search_provider == "brave" and not self.search_credential:
+            raise ValueError("web.search_provider 'brave' needs web.search_credential (an API key)")
+        return self
+
+    @field_validator("dns_servers")
+    @classmethod
+    def _dns(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        if not v:
+            raise ValueError("web.dns_servers needs at least one address")
+        for a in v:
+            try:
+                ipaddress.ip_address(a)
+            except ValueError as e:
+                raise ValueError(f"web.dns_servers: {a!r} is not an IP address") from e
         return v
 
 
@@ -366,6 +448,8 @@ class McpServer(_Model):
     name: Annotated[str, Field(pattern=_TOOLKEY_RE.pattern)]
     transport: Literal["http", "stdio"] = "http"
     url: str | None = None
+    # Connect over this Unix socket instead of TCP (url still names the path, e.g. http://localhost/mcp).
+    uds: SafePath | None = None
     command: tuple[str, ...] = ()
     bearer_credential: CredName | None = None
     timeout: Annotated[float, Field(gt=0, le=600)] = 20
@@ -387,7 +471,10 @@ class McpServer(_Model):
                 raise ValueError(f"mcp server {self.name!r}: url must be http(s)")
             if u.username or u.password:
                 raise ValueError(f"mcp server {self.name!r}: url must not contain credentials")
-            if not self.allow_remote:
+            if self.uds is not None:
+                if self.allow_remote:
+                    raise ValueError(f"mcp server {self.name!r}: allow_remote makes no sense with uds")
+            elif not self.allow_remote:
                 try:
                     loopback = ipaddress.ip_address(u.hostname).is_loopback
                 except ValueError:
@@ -401,15 +488,15 @@ class McpServer(_Model):
         else:
             if not self.command:
                 raise ValueError(f"mcp server {self.name!r}: transport 'stdio' needs command")
-            if self.url:
-                raise ValueError(f"mcp server {self.name!r}: url is only for transport 'http'")
+            if self.url or self.uds:
+                raise ValueError(f"mcp server {self.name!r}: url and uds are only for transport 'http'")
         if (self.status_key is None) != (self.status_tool is None):
             raise ValueError(f"mcp server {self.name!r}: set both status_key and status_tool, or neither")
         return self
 
     @property
     def port(self) -> int | None:
-        if not self.url:
+        if not self.url or self.uds:
             return None
         u = urlsplit(self.url)
         return u.port or (443 if u.scheme == "https" else 80)
@@ -432,6 +519,8 @@ class Services(_Model):
     helper_admin_socket_unit: UnitName = "kamu-helper-admin.socket"
     helper_app_socket_unit: UnitName = "kamu-helper-app.socket"
     firewall_unit: UnitName = "kamu-firewall.service"
+    web_unit: UnitName = "kamu-web.service"
+    web_socket_unit: UnitName = "kamu-web.socket"
     # Extra units to show in the panel (e.g. a companion app's API service).
     watch: tuple[UnitName, ...] = ()
     containers: tuple[Container, ...] = ()
@@ -443,7 +532,7 @@ class Services(_Model):
 
     @model_validator(mode="after")
     def _subsets(self) -> Services:
-        own = {self.gateway_unit, self.model_unit, self.firewall_unit, *self.watch}
+        own = {self.gateway_unit, self.model_unit, self.firewall_unit, self.web_unit, *self.watch}
         for u in self.restartable:
             if u not in own:
                 raise ValueError(f"services.restartable: {u} is not one of kamu's units or services.watch")
@@ -509,6 +598,7 @@ class Units(_Model):
     gateway: UnitLimits = UnitLimits(memory_max="1G", tasks_max=256)
     model: ModelUnit = ModelUnit()
     helper: UnitLimits = UnitLimits(memory_max="256M", tasks_max=64)
+    web: UnitLimits = UnitLimits(memory_max="512M", tasks_max=64)
 
 
 class Helper(_Model):
@@ -528,6 +618,8 @@ class KamuConfig(_Model):
     network: Network = Network()
     gateway: Gateway = Gateway()
     context: Context = Context()
+    locale: Locale = Locale()
+    web: Web = Web()
     model: ModelCfg = ModelCfg()
     mcp: tuple[McpServer, ...] = ()
     services: Services = Services()
@@ -542,6 +634,8 @@ class KamuConfig(_Model):
             raise ValueError("mcp server names must be unique")
         if "kamu" in names:
             raise ValueError("'kamu' is reserved for built-in tools")
+        if self.web.enabled and "web" in names:
+            raise ValueError("'web' is the name of kamu-web's tools while [web] is enabled; rename the mcp server")
         keys = [m.status_key for m in self.mcp if m.status_key]
         if len(set(keys)) != len(keys):
             raise ValueError("mcp status_key values must be unique")
@@ -553,9 +647,19 @@ class KamuConfig(_Model):
         if self.model.backend == "llama-swap" and self.model.server is None and self.model.base_url is None:
             # Not an error: the operator may run llama-swap themselves at llama_swap_listen.
             pass
-        sockets = {self.gateway.socket, self.gateway.cli.path, self.helper.admin_socket, self.helper.app_socket}
-        if len(sockets) != 4:
-            raise ValueError("gateway, cli and helper socket paths must all be different")
+        sockets = {
+            self.gateway.socket,
+            self.gateway.cli.path,
+            self.helper.admin_socket,
+            self.helper.app_socket,
+            self.web.socket,
+        }
+        if len(sockets) != 5:
+            raise ValueError("gateway, cli, helper and web socket paths must all be different")
+        if self.web.enabled:
+            u = self.users
+            if self.web.user in (u.model, u.gateway, u.operator):
+                raise ValueError("web.user must be its own user, not the model, gateway or operator user")
         return self
 
     def _check_ports(self) -> None:
@@ -601,6 +705,26 @@ class KamuConfig(_Model):
         return u
 
     @property
+    def web_mcp(self) -> McpServer | None:
+        """kamu-web as an MCP server for the gateway, when [web] is enabled."""
+        if not self.web.enabled:
+            return None
+        return McpServer(
+            name="web",
+            transport="http",
+            url="http://localhost/mcp",
+            uds=self.web.socket,
+            timeout=self.web.timeout,
+            untrusted=True,
+        )
+
+    @property
+    def mcp_servers(self) -> tuple[McpServer, ...]:
+        """Every MCP server the gateway talks to: [[mcp]] plus kamu-web."""
+        web = self.web_mcp
+        return (*self.mcp, web) if web else self.mcp
+
+    @property
     def model_base_url(self) -> str:
         if self.model.base_url:
             return self.model.base_url
@@ -628,4 +752,6 @@ class KamuConfig(_Model):
             units.append(s.helper_app_socket_unit)
         if self.firewall.enabled:
             units.append(s.firewall_unit)
+        if self.web.enabled:
+            units += [s.web_socket_unit, s.web_unit]
         return tuple(units)
