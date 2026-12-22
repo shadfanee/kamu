@@ -266,8 +266,15 @@ def approval_reason(msg: dict[str, Any]) -> str | None:
     head, sep, why = summary.partition(": ")
     if sep and head.startswith("Send to the internet with "):
         return f"it sends this to the internet, and {why}."
-    if (msg.get("action") or {}).get("tool") == "kamu.remember":
-        return "Kamu would keep this note and use it in future conversations."
+    action = msg.get("action") or {}
+    if action.get("tool") == "kamu.remember":
+        kind = (action.get("arguments") or {}).get("kind") or "general"
+        return {
+            "private": "Kamu would keep this as a private note: encrypted, and hidden from it except when you approve.",
+            "specific": "Kamu would keep this note and use it when you mention its topic.",
+        }.get(kind, "Kamu would keep this note and use it in every future conversation.")
+    if action.get("tool") == "kamu.recall_private":
+        return "Kamu asks to read a private note. It is used for this reply only and not kept."
     return None
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import shlex
 import sys
 import time
 from datetime import datetime
@@ -136,17 +137,15 @@ async def cmd_audit(a: argparse.Namespace) -> int:
 
 
 async def cmd_memory(a: argparse.Namespace) -> int:
-    req: dict[str, Any] = {"type": "memory", "op": a.op}
-    if a.op == "add":
-        if not a.text:
-            print("kamu-ctl: memory add needs the note's text", file=sys.stderr)
-            return 2
-        req.update(text=" ".join(a.text), private=a.private)
-    elif a.op in ("forget", "private", "public"):
-        if len(a.text) != 1 or not (a.text[0].isascii() and a.text[0].isdigit()):
-            print(f"kamu-ctl: memory {a.op} needs one note number", file=sys.stderr)
-            return 2
-        req["id"] = int(a.text[0])
+    from kamu.cli.chat import MEMORY_HELP, memory_rows, parse_memory_command
+
+    parsed = parse_memory_command(shlex.join(a.args))
+    if parsed is None:
+        print("usage (as in kamu-chat, without the slash):", file=sys.stderr)
+        for cmd, what in MEMORY_HELP:
+            print(f"  kamu-ctl {cmd.removeprefix('/'):<60} {what}", file=sys.stderr)
+        return 2
+    req: dict[str, Any] = {"type": "memory", **parsed}
     c = await _with_client(a)
     try:
         await c.wait_for("status", timeout=10)
@@ -160,8 +159,6 @@ async def cmd_memory(a: argparse.Namespace) -> int:
     if a.json:
         print(json.dumps(reply, indent=2))
         return 0
-    from kamu.cli.chat import memory_rows
-
     for _, line in memory_rows(reply):
         print(line)
     return 0
@@ -442,11 +439,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=50)
     p.add_argument("--json", action="store_true")
 
-    p = sub.add_parser("memory", help="list, add or forget the notes Kamu keeps about you")
-    p.add_argument("op", nargs="?", default="list", choices=["list", "add", "forget", "private", "public"])
-    p.add_argument("text", nargs="*", help="add: the note; forget/private/public: its number")
-    p.add_argument("--private", action="store_true", help="add: keep it out of the prompt")
+    p = sub.add_parser("memory", help="list or change the notes Kamu keeps about you (as /memory in kamu-chat)")
     p.add_argument("--json", action="store_true")
+    p.add_argument("args", nargs=argparse.REMAINDER, help="e.g. add --specific kamu 'Uses uv.'")
 
     cfgp = sub.add_parser("config", help="check, diff or render kamu.toml")
     csub = cfgp.add_subparsers(dest="config_cmd", required=True)

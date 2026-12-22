@@ -123,11 +123,19 @@ max_turns = 200
 [memory]
 # Notes Kamu keeps about you across conversations (docs/memory.md). You
 # approve each note the model proposes, or manage them with /memory in
-# kamu-chat or kamu-ctl memory. Non-private notes go into every system prompt.
+# kamu-chat or kamu-ctl memory. Three kinds: general notes go into every
+# system prompt; specific notes are attached to a message when your own words
+# match them; private notes are encrypted and the model sees only their labels.
 # max_items = 200
 # max_chars = 500
-# Characters of notes in the prompt, newest first; 0 = look them up only.
+# Characters of general notes in the prompt, newest first; 0 = search only.
 # prompt_chars = 2000
+# Specific notes attached per message, and their total characters.
+# match_notes = 5
+# match_chars = 1000
+# The key that encrypts private notes: a credential for the gateway unit
+# holding 32 random bytes (base64 or hex). Unset: no private notes.
+key_credential = "memory-key"
 
 [locale]
 # For kamu.current_time, kamu.location and the date line in the system prompt.

@@ -282,20 +282,27 @@ class Locale(_Model):
 class Memory(_Model):
     """Notes Kamu keeps about the user across conversations (see docs/memory.md).
 
-    The model can only propose a note (``kamu.remember``, always Act tier); the
-    user approves each one, or adds and removes notes with ``/memory`` in
-    kamu-chat or ``kamu-ctl memory``. Notes marked private are left out of the
-    prompt and reached only through ``kamu.memory_search``, which marks the
-    conversation private.
+    Three kinds: ``general`` notes go into every system prompt; ``specific``
+    notes are attached to a message when the user's own words match them;
+    ``private`` notes are encrypted, shown to the model only as a label, and
+    revealed one at a time with ``kamu.recall_private`` after the user approves.
+    The model only proposes notes (``kamu.remember``, always Act tier); the user
+    manages them with ``/memory`` in kamu-chat or ``kamu-ctl memory``.
     """
 
     # Most notes kept; adding past this asks the user to forget some first.
     max_items: Annotated[int, Field(ge=1, le=2000)] = 200
     # Longest single note, in characters. Notes are one line each.
     max_chars: Annotated[int, Field(ge=20, le=2000)] = 500
-    # Characters of (non-private) notes put into every system prompt, newest
-    # first. 0: none, and the model looks notes up with kamu.memory_search.
+    # Characters of general notes put into every system prompt, newest first.
+    # 0: none (the model looks them up with kamu.memory_search).
     prompt_chars: Annotated[int, Field(ge=0, le=20_000)] = 2000
+    # Specific notes attached to each message when the user's words match them.
+    match_notes: Annotated[int, Field(ge=0, le=20)] = 5
+    match_chars: Annotated[int, Field(ge=0, le=10_000)] = 1000
+    # Credential holding the key that encrypts private notes (32 random bytes,
+    # base64 or hex), for the gateway unit only. Unset: no private notes.
+    key_credential: CredName | None = None
 
 
 class Web(_Model):

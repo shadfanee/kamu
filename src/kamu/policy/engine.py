@@ -10,8 +10,10 @@ private data, and (with ``url_argument``) only for a URL the user typed or an
 earlier egress result contained. Otherwise it needs approval like an Act tool,
 so the model can never quietly carry mail into a search query or a URL.
 
-Memory: ``kamu.remember`` runs only at Act tier, whatever the policy says,
-so every note the model proposes is approved by the user before it is kept.
+Memory: ``kamu.remember`` and ``kamu.recall_private`` run only at Act tier,
+whatever the policy says: every note the model proposes, and every private
+note it wants to read, is approved by the user first. An egress call whose
+arguments contain a private note's text needs approval in any conversation.
 """
 
 from __future__ import annotations
@@ -49,7 +51,7 @@ class Decision:
 MAX_ARG_BYTES = 64_000
 
 # Built-in tools that change what Kamu keeps: refused unless the policy makes them Act.
-ACT_ONLY = frozenset({"kamu.remember"})
+ACT_ONLY = frozenset({"kamu.remember", "kamu.recall_private"})
 
 
 def parse_arguments(raw: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -88,6 +90,7 @@ def decide(
     tainted: bool,
     private: bool = False,
     url_known: Callable[[str], bool] | None = None,
+    leak: Callable[[dict[str, Any]], str | None] | None = None,
 ) -> Decision:
     if stopped:
         return Decision(Verdict.REFUSE, "tools are stopped", Tier.NEVER)
@@ -105,7 +108,7 @@ def decide(
     if qualified in ACT_ONLY and tier is not Tier.ACT:
         return Decision(Verdict.REFUSE, f"{qualified} must be Act tier in the policy", tier)
     if tier is Tier.READ:
-        why = _egress_escalation(policy, qualified, args, private, url_known)
+        why = _egress_escalation(policy, qualified, args, private, url_known, leak)
         if why is not None:
             return Decision(Verdict.NEEDS_APPROVAL, f"egress: {why}", tier, args, escalated=why)
         return Decision(Verdict.RUN, "read tier", tier, args)
@@ -126,10 +129,14 @@ def _egress_escalation(
     args: dict[str, Any],
     private: bool,
     url_known: Callable[[str], bool] | None,
+    leak: Callable[[dict[str, Any]], str | None] | None = None,
 ) -> str | None:
     rule = policy.rule(qualified)
     if rule is None or not rule.egress:
         return None
+    label = leak(args) if leak is not None else None
+    if label is not None:
+        return f"it contains your private note {label!r}"
     if private:
         return "this conversation contains your private data (such as email)"
     if rule.url_argument is not None:
@@ -141,7 +148,7 @@ def _egress_escalation(
 
 # ---- wrapping tool output for the model --------------------------------------
 
-_TAG_LOOKALIKE = re.compile(r"<(\s*/?\s*(?:untrusted|tool_result|tool_error))", re.IGNORECASE)
+_TAG_LOOKALIKE = re.compile(r"<(\s*/?\s*(?:untrusted|tool_result|tool_error|kamu_notes))", re.IGNORECASE)
 
 
 def _escape(text: str) -> str:

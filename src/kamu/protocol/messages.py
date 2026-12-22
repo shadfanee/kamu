@@ -92,15 +92,19 @@ class LocalApproval(_In):
 class MemoryRequest(_In):
     """Read or change the notes Kamu keeps (CLI socket only: someone at the machine).
 
-    ``list``; ``add`` (``text``, optional ``private``); ``forget``, ``private``
-    and ``public`` (``id``). Always answered with ``memories``, or ``error``.
+    ``list``; ``add`` (``text``, optional ``kind``, ``topic``, ``label``);
+    ``edit`` (``id``, ``text``); ``move`` (``id``, ``kind``, optional ``topic``
+    or ``label``); ``forget`` (``id``); ``show`` (``id``: a private note's
+    text). Always answered with ``memories``, or ``error``.
     """
 
     type: Literal["memory"]
-    op: Literal["list", "add", "forget", "private", "public"]
+    op: Literal["list", "add", "edit", "move", "forget", "show"]
     id: Annotated[int, Field(ge=1)] | None = None
     text: Annotated[str, Field(min_length=1, max_length=5000)] | None = None
-    private: bool = False
+    kind: Literal["general", "specific", "private"] | None = None
+    topic: Annotated[str, Field(max_length=200)] | None = None
+    label: Annotated[str, Field(max_length=200)] | None = None
 
 
 class Cancel(_In):
@@ -276,21 +280,26 @@ class Audit(_Out):
 
 class MemoryNote(_Out):
     id: int
-    text: str
-    private: bool
+    kind: Literal["general", "specific", "private"]
+    # None for private notes: their text is only sent in answer to ``show``.
+    text: str | None
+    topic: str | None = None
+    label: str | None = None
     source: Literal["user", "kamu"]
     created: int
 
 
 class Memories(_Out):
     """CLI socket only: every note, oldest first, after a ``memory`` request.
-    ``changed`` names the note the request added or changed, if any."""
+    ``changed`` names the note the request added or changed, if any;
+    ``revealed`` is the text of the private note asked for with ``show``."""
 
     type: Literal["memories"] = "memories"
     op: str
     notes: list[MemoryNote]
     changed: int | None = None
     detail: str | None = None
+    revealed: str | None = None
 
 
 Outbound = (

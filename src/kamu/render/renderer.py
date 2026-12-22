@@ -78,6 +78,7 @@ def _context(cfg: KamuConfig) -> dict[str, object]:
     credentials = sorted(
         {m.bearer_credential for m in cfg.mcp_servers if m.bearer_credential}
         | ({cfg.model.api_key_credential} if cfg.model.api_key_credential else set())
+        | ({cfg.memory.key_credential} if cfg.memory.key_credential else set())
     )
 
     def users_set(names: list[str]) -> str:

@@ -45,6 +45,9 @@ class ToolResult:
     # The result holds the user's private data even though the tool's policy
     # rule isn't marked private (a private memory note). Built-in tools only.
     private: bool = False
+    # Used for this reply only: never stored in history or the audit log
+    # (a revealed private note). Built-in tools only.
+    ephemeral: bool = False
 
 
 @dataclass

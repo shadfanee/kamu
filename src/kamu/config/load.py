@@ -107,9 +107,9 @@ def check_policy_against_config(cfg: KamuConfig, policy: Policy) -> list[str]:
             problems.append(
                 f"policy tool {name!r}: only built-in tools can be Draft tier (an MCP tool may have side effects)"
             )
-        if name == "kamu.remember" and rule.tier not in (Tier.ACT, Tier.NEVER):
+        if name in ("kamu.remember", "kamu.recall_private") and rule.tier not in (Tier.ACT, Tier.NEVER):
             problems.append(
-                f"policy tool {name!r}: must be act (each note needs your approval) or never; "
+                f"policy tool {name!r}: must be act (each use needs your approval) or never; "
                 "the gateway refuses it at any other tier"
             )
         if server == "web" and cfg.web.enabled and rule.tier is not Tier.NEVER and not rule.egress:

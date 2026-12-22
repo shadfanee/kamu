@@ -33,10 +33,11 @@ by the prompt.
   without your approval ([docs/web.md](docs/web.md)).
 * **Time and location**: built-in tools for the current time and your
   (operator-set) location, and today's date in the prompt.
-* **Memory you approve**: short notes about you, kept across conversations.
-  The model can only propose a note; you approve each one, or manage them
-  with `/memory`. Private notes stay out of the prompt
-  ([docs/memory.md](docs/memory.md)).
+* **Memory you approve**: short notes about you, kept across conversations:
+  general ones in every prompt, topic ones attached when you mention the
+  topic, and private ones encrypted, shown to the model only as labels and
+  read only with your approval. The model can only propose a note; you
+  manage them with `/memory` ([docs/memory.md](docs/memory.md)).
 * **Stop**: one message disables every tool; only the local machine can resume.
 * **One config file**: `kamu.toml` describes the whole deployment. kamu
   generates the llama-swap config, hardened systemd units and nftables rules

@@ -135,14 +135,22 @@ are the same as for `approval_decision`.
 ### `memory` (CLI socket only)
 
 ```json
-{"type": "memory", "op": "add", "text": "Prefers short answers.", "private": false}
+{"type": "memory", "op": "add", "kind": "specific", "topic": "kamu", "text": "Uses uv and pytest."}
 ```
 
-Lists or changes the notes Kamu keeps ([memory.md](memory.md)). `op` is
-`list`, `add` (`text`, optional `private`), or `forget`, `private` or
-`public` (`id`, the note's number). Answered with `memories`, or
-`error {code: "bad_request"}` with a `detail` for the user (no such note, too
-long, too many notes). On the main socket it gets `error {code: "forbidden"}`.
+Lists or changes the notes Kamu keeps ([memory.md](memory.md)). `op` is one of:
+
+* `list`
+* `add`: `text`, optional `kind` (`general`, the default, `specific` or
+  `private`), `topic` (specific) or `label` (private, required)
+* `edit`: `id`, `text`
+* `move`: `id`, `kind`, optional `topic` or `label`
+* `forget`: `id`
+* `show`: `id` of a private note; its text comes back in `revealed`
+
+Answered with `memories`, or `error {code: "bad_request"}` with a `detail`
+for the user (no such note, too long, too many notes, no key for private
+notes). On the main socket it gets `error {code: "forbidden"}`.
 
 ## Kamu → client
 
@@ -338,13 +346,15 @@ grow; clients ignore what they don't know. Never contains secrets.
 ### `memories` (CLI socket only)
 
 ```json
-{"type": "memories", "op": "add", "notes": [{"id": 1, "text": "Prefers short answers.", "private": false, "source": "user", "created": 1767225600}], "changed": 1}
+{"type": "memories", "op": "add", "notes": [{"id": 1, "kind": "general", "text": "Prefers short answers.", "source": "user", "created": 1767225600}, {"id": 2, "kind": "private", "label": "student number", "source": "kamu", "created": 1767225700}], "changed": 1}
 ```
 
-Every note, oldest first, after a `memory` request. `source` is `user` (added
-with `memory`) or `kamu` (proposed with `kamu.remember` and approved).
+Every note, oldest first, after a `memory` request. A private note has a
+`label` and no `text`; a specific note may have a `topic`. `source` is `user`
+(added with `memory`) or `kamu` (proposed with `kamu.remember` and approved).
 `changed` is the note the request added or changed; with `op` `add`,
-`detail: "already kept"` means an identical note existed.
+`detail: "already kept"` means an identical note existed. After `show`,
+`revealed` holds the private note's text.
 
 ## Message ordering
 

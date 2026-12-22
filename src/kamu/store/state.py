@@ -45,8 +45,11 @@ CREATE INDEX IF NOT EXISTS turns_conv ON turns(conversation_id, id);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL DEFAULT 'general',
     text TEXT NOT NULL,
-    private INTEGER NOT NULL DEFAULT 0,
+    sealed INTEGER NOT NULL DEFAULT 0,
+    topic TEXT,
+    label TEXT,
     source TEXT NOT NULL,
     created REAL NOT NULL
 );
@@ -81,10 +84,21 @@ def estimate_tokens(chars: int) -> int:
 @dataclass(frozen=True)
 class MemoryRow:
     id: int
-    text: str
-    private: bool
+    kind: str  # "general", "specific" or "private"
+    text: str  # for a sealed private note: the ciphertext (kamu.store.sealed)
+    sealed: bool
+    topic: str | None
+    label: str | None
     source: str  # "user" (added by the user) or "kamu" (proposed by the model, approved by the user)
     created: float
+
+    @property
+    def private(self) -> bool:
+        return self.kind == "private"
+
+
+def _memory_row(r: tuple[Any, ...]) -> MemoryRow:
+    return MemoryRow(r[0], r[1], r[2], bool(r[3]), r[4], r[5], r[6], r[7])
 
 
 @dataclass(frozen=True)
@@ -115,6 +129,15 @@ class StateStore:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(conversations)")}
         if cols and "private" not in cols:
             self.db.execute("ALTER TABLE conversations ADD COLUMN private INTEGER NOT NULL DEFAULT 0")
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(memories)")}
+        if cols and "kind" not in cols:
+            # 0.4.0 notes: a private flag, no kinds. Private notes get a placeholder
+            # label and stay plaintext until the gateway seals them with the key.
+            self.db.execute("ALTER TABLE memories ADD COLUMN kind TEXT NOT NULL DEFAULT 'general'")
+            self.db.execute("ALTER TABLE memories ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0")
+            self.db.execute("ALTER TABLE memories ADD COLUMN topic TEXT")
+            self.db.execute("ALTER TABLE memories ADD COLUMN label TEXT")
+            self.db.execute("UPDATE memories SET kind = 'private', label = 'private note ' || id WHERE private = 1")
 
     def close(self) -> None:
         self.db.close()
@@ -250,24 +273,56 @@ class StateStore:
     # ---- memories -----------------------------------------------------------
 
     def memories(self) -> list[MemoryRow]:
-        rows = self.db.execute("SELECT id, text, private, source, created FROM memories ORDER BY id").fetchall()
-        return [MemoryRow(r[0], r[1], bool(r[2]), r[3], r[4]) for r in rows]
+        rows = self.db.execute(
+            "SELECT id, kind, text, sealed, topic, label, source, created FROM memories ORDER BY id"
+        ).fetchall()
+        return [_memory_row(r) for r in rows]
 
-    def add_memory(self, text: str, private: bool, source: str) -> MemoryRow:
+    def memory(self, memory_id: int) -> MemoryRow | None:
+        r = self.db.execute(
+            "SELECT id, kind, text, sealed, topic, label, source, created FROM memories WHERE id = ?", (memory_id,)
+        ).fetchone()
+        return _memory_row(r) if r else None
+
+    def add_memory(
+        self, kind: str, text: str, sealed: bool, topic: str | None, label: str | None, source: str
+    ) -> MemoryRow:
         now = time.time()
         cur = self.db.execute(
-            "INSERT INTO memories(text, private, source, created) VALUES (?, ?, ?, ?)",
-            (text, int(private), source, now),
+            "INSERT INTO memories(kind, text, sealed, topic, label, source, created) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (kind, text, int(sealed), topic, label, source, now),
         )
         assert cur.lastrowid is not None
-        return MemoryRow(cur.lastrowid, text, private, source, now)
+        return MemoryRow(cur.lastrowid, kind, text, sealed, topic, label, source, now)
+
+    def update_memory(
+        self, memory_id: int, kind: str, text: str, sealed: bool, topic: str | None, label: str | None
+    ) -> bool:
+        cur = self.db.execute(
+            "UPDATE memories SET kind = ?, text = ?, sealed = ?, topic = ?, label = ? WHERE id = ?",
+            (kind, text, int(sealed), topic, label, memory_id),
+        )
+        return cur.rowcount == 1
 
     def delete_memory(self, memory_id: int) -> bool:
         return self.db.execute("DELETE FROM memories WHERE id = ?", (memory_id,)).rowcount == 1
 
-    def set_memory_private(self, memory_id: int, private: bool) -> bool:
-        cur = self.db.execute("UPDATE memories SET private = ? WHERE id = ?", (int(private), memory_id))
-        return cur.rowcount == 1
+    def scrub_approval_action(self, approval_id: str, action: dict[str, Any]) -> None:
+        """Replace a decided approval's stored action (one that held a private note's text)."""
+        self.db.execute(
+            "UPDATE approvals SET action = ? WHERE approval_id = ? AND state != 'pending'",
+            (json.dumps(action, ensure_ascii=False), approval_id),
+        )
+
+    def decided_approvals_for(self, tool: str) -> list[StoredApproval]:
+        ids = [
+            r[0]
+            for r in self.db.execute(
+                "SELECT approval_id FROM approvals WHERE state != 'pending' AND json_extract(action, '$.tool') = ?",
+                (tool,),
+            )
+        ]
+        return [a for i in ids if (a := self.get_approval(i)) is not None]
 
     # ---- approvals ----------------------------------------------------------
 

@@ -35,6 +35,9 @@ DEV_POLICY: dict[str, Any] = {
         "mail.set_flag": {"tier": "act"},
         "mail.send_message": {"tier": "never"},
         "kamu.draft_reply": {"tier": "draft"},
+        "kamu.remember": {"tier": "act"},
+        "kamu.memory_search": {"tier": "read"},
+        "kamu.recall_private": {"tier": "act"},
     },
 }
 
@@ -55,6 +58,7 @@ def dev_config(model_url: str, backend: str, mcp_url: str | None) -> KamuConfig:
         },
         "gateway": {
             "cli": {"enabled": True, "approvals": True},
+            "approval_wait": 60,
             "max_tool_calls": 8,
             "request_timeout": 120,
             "tool_timeout": 10,
@@ -71,6 +75,7 @@ def dev_config(model_url: str, backend: str, mcp_url: str | None) -> KamuConfig:
         if mcp_url
         else [],
         "firewall": {"enabled": False},
+        "memory": {"key_credential": "memory-key"},
     }
     return KamuConfig.model_validate(data)
 
@@ -83,6 +88,10 @@ async def amain(a: argparse.Namespace) -> None:
     token = secrets.token_urlsafe(24)
     (creds / "mail-mcp-token").write_text(token)
     (creds / "mail-mcp-token").chmod(0o600)
+    key = creds / "memory-key"
+    if not key.exists():  # kept across restarts in the same folder, so private notes stay readable
+        key.write_text(secrets.token_bytes(32).hex())
+        key.chmod(0o600)
     (d / "policy.json").write_text(json.dumps(DEV_POLICY, indent=2))
     (d / "system-prompt.md").write_text(DEV_PROMPT)
     if not (d / "devices.json").exists():

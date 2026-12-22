@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import shlex
 import signal
 import sys
 import threading
@@ -37,10 +38,13 @@ COMMANDS: tuple[tuple[str, str], ...] = (
 
 MEMORY_HELP: tuple[tuple[str, str], ...] = (
     ("/memory", "list the notes Kamu keeps about you"),
-    ("/memory add <text>", "keep a note (in every conversation's instructions)"),
-    ("/memory add --private <text>", "keep a private note (only looked up when needed)"),
+    ("/memory add <text>", "a general note: in every conversation"),
+    ('/memory add --specific "<topic>" <text>', "a topic note: attached when you mention the topic"),
+    ('/memory add --private "<label>" <text>', "a private note: encrypted, Kamu sees only the label"),
+    ("/memory edit <n> <text>", "change note n's text"),
+    ('/memory move <n> general|specific ["<topic>"]|private "<label>"', "change note n's kind"),
+    ("/memory show <n>", "show private note n here"),
     ("/memory forget <n>", "delete note n"),
-    ("/memory private <n>", "make note n private (or: /memory public <n>)"),
 )
 
 NOTIFY_TEXT = {
@@ -216,7 +220,7 @@ class Chat:
     async def memory(self, args: str) -> None:
         req = parse_memory_command(args)
         if req is None:
-            self.ui.lines([("", f"{c:<30} {d}") for c, d in MEMORY_HELP])
+            self.ui.lines([("", f"{c:<62} {d}") for c, d in MEMORY_HELP])
             return
         await self.client.send({"type": "memory", **req})
 
@@ -253,44 +257,87 @@ class Chat:
         return True
 
 
+def _note_id(value: str) -> int | None:
+    return int(value) if value.isascii() and value.isdigit() and int(value) > 0 else None
+
+
 def parse_memory_command(args: str) -> dict[str, Any] | None:
-    """``/memory`` arguments as a ``memory`` request, or None for help."""
-    op, _, rest = args.strip().partition(" ")
-    rest = rest.strip()
-    if op in ("", "list"):
+    """``/memory`` arguments as a ``memory`` request, or None for help. Quote topics and labels."""
+    try:
+        parts = shlex.split(args)
+    except ValueError:
+        return None
+    if not parts or parts == ["list"]:
         return {"op": "list"}
+    op, rest = parts[0], parts[1:]
     if op == "add":
-        flag, _, after = rest.partition(" ")
-        private = flag == "--private"
-        text = after.strip() if private else rest
-        return {"op": "add", "text": text, "private": private} if text else None
-    if op in ("forget", "private", "public") and rest.isascii() and rest.isdigit() and int(rest) > 0:
-        return {"op": op, "id": int(rest)}
+        if rest and rest[0] in ("--specific", "--private"):
+            if len(rest) < 3:
+                return None
+            kind = rest[0].removeprefix("--")
+            name = "topic" if kind == "specific" else "label"
+            return {"op": "add", "kind": kind, name: rest[1], "text": " ".join(rest[2:])}
+        return {"op": "add", "kind": "general", "text": " ".join(rest)} if rest else None
+    note = _note_id(rest[0]) if rest else None
+    if note is None:
+        return None
+    if op in ("forget", "show") and len(rest) == 1:
+        return {"op": op, "id": note}
+    if op == "edit" and len(rest) >= 2:
+        return {"op": "edit", "id": note, "text": " ".join(rest[1:])}
+    if op == "move" and len(rest) >= 2 and rest[1] in ("general", "specific", "private"):
+        req: dict[str, Any] = {"op": "move", "id": note, "kind": rest[1]}
+        name = " ".join(rest[2:])
+        if rest[1] == "specific" and name:
+            req["topic"] = name
+        elif rest[1] == "private" and name:
+            req["label"] = name
+        elif rest[1] == "general" and name:
+            return None
+        return req
     return None
+
+
+_KIND_TITLES = (
+    ("general", "General (in every conversation)"),
+    ("specific", "Specific (attached when you mention the topic)"),
+    ("private", "Private (encrypted; Kamu sees only the label and asks you each time)"),
+)
 
 
 def memory_rows(msg: dict[str, Any]) -> list[tuple[str, str]]:
     notes = [n for n in msg.get("notes") or [] if isinstance(n, dict)]
     changed = msg.get("changed")
     op = str(msg.get("op"))
+    if op == "show" and msg.get("revealed") is not None:
+        note = next((n for n in notes if n.get("id") == changed), {})
+        label = clean(str(note.get("label") or ""))
+        return [("warn", f"Private note {changed} ({label}): {clean(str(msg['revealed']))}")]
     rows: list[tuple[str, str]] = []
     if op == "add" and changed is not None:
         rows.append(("ok", f"Already kept as note {changed}." if msg.get("detail") else f"Kept as note {changed}."))
     elif op == "forget":
         rows.append(("ok", "Forgotten."))
-    elif op in ("private", "public") and changed is not None:
-        rows.append(("ok", f"Note {changed} is now {op}."))
+    elif op in ("edit", "move") and changed is not None:
+        rows.append(("ok", f"Note {changed} changed."))
     if op != "list":
         return rows
     if not notes:
         return [("muted", "Kamu keeps no notes about you yet. Add one with /memory add <text>.")]
-    for n in notes:
-        tags = [
-            t for t in ("private" if n.get("private") else "", "from Kamu" if n.get("source") == "kamu" else "") if t
-        ]
-        suffix = f"  ({', '.join(tags)})" if tags else ""
-        rows.append(("", f"{n.get('id'):>4}. {clean(str(n.get('text')))}{suffix}"))
-    rows.append(("muted", "Private notes stay out of the prompt; Kamu looks them up only when needed."))
+    for kind, title in _KIND_TITLES:
+        group = [n for n in notes if n.get("kind") == kind]
+        if not group:
+            continue
+        rows.append(("bold", title))
+        for n in group:
+            if kind == "private":
+                body = f"{clean(str(n.get('label')))}  (hidden: /memory show {n.get('id')})"
+            elif kind == "specific" and n.get("topic"):
+                body = f"[{clean(str(n.get('topic')))}] {clean(str(n.get('text')))}"
+            else:
+                body = clean(str(n.get("text")))
+            suffix = "  (from Kamu)" if n.get("source") == "kamu" else ""
+            rows.append(("", f"{n.get('id'):>4}. {body}{suffix}"))
     return rows
 
 

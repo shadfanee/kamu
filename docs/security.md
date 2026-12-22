@@ -44,9 +44,11 @@ Limits live in code and in the operating system, never in the prompt.
    example a mail MCP server), matched by socket owner (`meta skuid`) before
    NAT, so container port forwards are covered too.
 7. **Memory you approve.** The model can only propose a note
-   (`kamu.remember`, forced to Act tier); notes are folded to one line, and
-   private ones reach the model only through a search that marks the
-   conversation private ([memory.md](memory.md)).
+   (`kamu.remember`, forced to Act tier); notes are folded to one line.
+   Topic notes are matched against your own words only. Private notes are
+   encrypted at rest, shown to the model as labels, read only with your
+   approval for one reply, kept out of stored history and the audit log, and
+   web calls that contain one ask first ([memory.md](memory.md)).
 8. **An append-only audit log** with a hash chain. Every request, tool call,
    decision and outcome is recorded (event types, tool names, tiers,
    argument hashes, timings; no content unless `gateway.log_content` is on).

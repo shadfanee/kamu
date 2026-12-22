@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import re
 import secrets
 import time
 from collections.abc import Callable, Coroutine
@@ -27,7 +28,7 @@ from kamu.approvals.verify import Decision as SignedDecision
 from kamu.backends.base import Finished, ModelBackend, ModelError, ModelState, Reasoning, Text, ToolCall, Unsupported
 from kamu.config.policy import Policy, Tier
 from kamu.config.schema import KamuConfig
-from kamu.policy.engine import Verdict, decide, wrap_error, wrap_result
+from kamu.policy.engine import ACT_ONLY, Verdict, decide, wrap_error, wrap_result
 from kamu.policy.urls import extract_urls, extract_user_urls, url_hash
 from kamu.protocol import messages as m
 from kamu.protocol.canonical import action_hash
@@ -35,7 +36,7 @@ from kamu.store.audit import AuditLog
 from kamu.store.memory import Memories, NoteError
 from kamu.store.state import StateStore, StoredApproval, estimate_tokens
 from kamu.tools.base import ToolResult, ToolSpec
-from kamu.tools.builtin import draft_summary, remember_summary, today_note
+from kamu.tools.builtin import draft_summary, recall_summary, remember_summary, today_note
 from kamu.tools.registry import Registry
 
 log = logging.getLogger("kamu.gateway")
@@ -88,6 +89,45 @@ def _clip(value: Any, depth: int = 0) -> Any:
     return str(value)[:200]
 
 
+@dataclass(frozen=True)
+class Outcome:
+    """What a tool call gives the model. ``secret``: a revealed private note, used
+    for this reply and redacted before the exchange is stored."""
+
+    text: str
+    secret: str | None = None
+
+
+def _strings(value: Any, depth: int = 0) -> list[str]:
+    if depth > 6:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _strings(v, depth + 1)]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings(v, depth + 1)]
+    return [str(value)] if isinstance(value, (int, float)) else []
+
+
+def redact(text: str, secrets: list[str]) -> str:
+    """Replace each secret (whole, or its numbers and codes) in text, ignoring case and separators."""
+    from kamu.store.memory import needles
+
+    for secret in secrets:
+        exact, codes = needles(secret)
+        for n in exact:
+            text = re.sub(re.escape(n), "[private note]", text, flags=re.IGNORECASE)
+            # The same text as it appears inside a JSON string.
+            esc = json.dumps(n, ensure_ascii=False)[1:-1]
+            if esc != n:
+                text = re.sub(re.escape(esc), "[private note]", text, flags=re.IGNORECASE)
+        for c in codes:
+            pattern = r"[\W_]*".join(re.escape(ch) for ch in c)
+            text = re.sub(pattern, "[private note]", text, flags=re.IGNORECASE)
+    return text
+
+
 @dataclass
 class Gateway:
     cfg: KamuConfig
@@ -111,7 +151,7 @@ class Gateway:
     model_override: ModelState | None = None
     status_cache: dict[str, StatusCache] = field(default_factory=dict)
     # Replies waiting in-turn for an approval decision: approval_id -> future of the tool result text.
-    waiters: dict[str, asyncio.Future[str]] = field(default_factory=dict)
+    waiters: dict[str, asyncio.Future[Outcome]] = field(default_factory=dict)
     _gen_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _bg: list[asyncio.Task[None]] = field(default_factory=list)
     _tasks: set[asyncio.Task[None]] = field(default_factory=set)
@@ -319,9 +359,12 @@ class Gateway:
         while True:
             await asyncio.sleep(10)
             now = self.clock()
-            for aid in self.state.expire_approvals(int(now)):
+            expired = self.state.expire_approvals(int(now))
+            for aid in expired:
                 self.audit.record("approval_expired", approval_id=aid)
                 self.broadcast(m.Notify(kind="action_expired", ref_id=aid))
+            if expired:
+                self._scrub_private_actions()
             if now - last_prune > 3600:
                 n = self.state.prune(self.cfg.context.max_age_days)
                 if n:
@@ -516,10 +559,17 @@ class Gateway:
         system = {"role": "system", "content": prompt}
         base_cost = estimate_tokens(len(prompt) + len(json.dumps(tools_json)))
         self._remember_urls(conv, extract_user_urls(msg.text))
-        fixed_cost = base_cost + estimate_tokens(len(msg.text))
+        # Topic notes that match the user's own words ride along with this message
+        # only; history keeps the message as the user wrote it.
+        notes = self._matched_notes(conv, mid, msg.text)
+        sent_user = {"role": "user", "content": f"{notes}\n\n{msg.text}" if notes else msg.text}
+        fixed_cost = base_cost + estimate_tokens(len(sent_user["content"]))
         budget = max(0, self.cfg.context_max_tokens - fixed_cost)
         history = self.state.context(conv, budget, self.cfg.context.max_turns, self.cfg.context.max_age_days)
         exchange: list[dict[str, Any]] = [{"role": "user", "content": msg.text}]
+        # Revealed private notes: used in this reply, redacted before it is stored.
+        secrets_seen: list[str] = []
+        placeholders: dict[str, str] = {}
         calls_used = 0
         cap_hit = False
 
@@ -528,7 +578,7 @@ class Gateway:
             # while a reply waits for an approval.
             async with self._gen_lock:
                 text, fin = await self._generate(
-                    conn, mid, [system, *history, *exchange], [] if cap_hit else tools_json
+                    conn, mid, [system, *history, sent_user, *exchange[1:]], [] if cap_hit else tools_json
                 )
             assistant: dict[str, Any] = {"role": "assistant", "content": text or None}
             calls = [] if cap_hit else fin.tool_calls
@@ -543,14 +593,17 @@ class Gateway:
             for call in calls:
                 if calls_used >= g.max_tool_calls:
                     cap_hit = True
-                    result = wrap_error(
-                        None, f"tool call limit reached ({g.max_tool_calls}); answer with what you have"
+                    out = Outcome(
+                        wrap_error(None, f"tool call limit reached ({g.max_tool_calls}); answer with what you have")
                     )
                     self.audit.record("tool_cap", conversation_id=conv, message_id=mid, count=calls_used)
                 else:
                     calls_used += 1
-                    result = await self._execute(conn, msg, call, offered_names)
-                exchange.append({"role": "tool", "tool_call_id": call.id, "content": result})
+                    out = await self._execute(conn, msg, call, offered_names)
+                if out.secret is not None:
+                    secrets_seen.append(out.secret)
+                    placeholders[call.id] = "[A private note was shown here for one reply. It was not kept.]"
+                exchange.append({"role": "tool", "tool_call_id": call.id, "content": out.text})
             if cap_hit:
                 # One last turn without tools so the model can answer from what it has.
                 continue
@@ -558,14 +611,17 @@ class Gateway:
             note = f"\n\n[Kamu stopped after {g.max_tool_calls} tool calls.]"
             self._send(conn, m.Token(message_id=mid, text=note))
             exchange[-1]["content"] = (exchange[-1].get("content") or "") + note
-        self.state.append_exchange(conv, exchange)
-        carried = history + exchange
+        stored = self._redact_exchange(exchange, secrets_seen, placeholders)
+        self.state.append_exchange(conv, stored)
+        carried = history + stored
         return base_cost + estimate_tokens(sum(len(json.dumps(x, ensure_ascii=False)) for x in carried))
 
     def _system_prompt(self, offered: set[str]) -> str:
         parts = [self.system_prompt.rstrip()]
         if self.memory is not None and self.cfg.memory.prompt_chars > 0:
-            notes = self.memory.prompt_block("kamu.memory_search" in offered)
+            notes = self.memory.prompt_block(
+                search_tool="kamu.memory_search" in offered, recall_tool="kamu.recall_private" in offered
+            )
             if notes:
                 parts.append(notes)
         if self.cfg.locale.date_in_prompt:
@@ -578,31 +634,42 @@ class Gateway:
 
     def _memory_request(self, conn: Conn, msg: m.MemoryRequest) -> None:
         assert conn.kind == "cli"
-        if self.memory is None:
+        mem = self.memory
+        if mem is None:
             conn.send(m.Error(code=m.ErrorCode.UNSUPPORTED, detail="memory is not available"))
             return
         changed: int | None = None
         detail: str | None = None
+        revealed: str | None = None
         try:
             if msg.op == "add":
                 if not msg.text:
                     raise NoteError("give the note's text")
-                row, new = self.memory.add(msg.text, private=msg.private, source="user")
+                row, new = mem.add(
+                    msg.text, kind=msg.kind or "general", topic=msg.topic, label=msg.label, source="user"
+                )
                 changed = row.id
                 if new:
-                    self._audit_memory(conn, "add", row.id, private=row.private, chars=len(row.text))
+                    self._audit_memory(conn, "add", row.id, chars=len(msg.text))
                 else:
                     detail = "already kept"
-            elif msg.op in ("forget", "private", "public"):
+            elif msg.op != "list":
                 if msg.id is None:
                     raise NoteError("give the note's number")
                 if msg.op == "forget":
-                    ok = self.memory.forget(msg.id)
-                else:
-                    ok = self.memory.set_private(msg.id, msg.op == "private")
-                if not ok:
-                    raise NoteError(f"there is no note {msg.id}")
-                changed = None if msg.op == "forget" else msg.id
+                    if not mem.forget(msg.id):
+                        raise NoteError(f"there is no note {msg.id}")
+                elif msg.op == "edit":
+                    if not msg.text:
+                        raise NoteError("give the note's new text")
+                    changed = mem.edit(msg.id, msg.text).id
+                elif msg.op == "move":
+                    if msg.kind is None:
+                        raise NoteError("say which kind: general, specific or private")
+                    changed = mem.move(msg.id, msg.kind, topic=msg.topic, label=msg.label).id
+                elif msg.op == "show":
+                    revealed = mem.reveal(msg.id)  # CLI socket only: someone at the machine
+                    changed = msg.id
                 self._audit_memory(conn, msg.op, msg.id)
         except NoteError as e:
             conn.send(m.Error(code=m.ErrorCode.BAD_REQUEST, detail=str(e)[:300]))
@@ -610,17 +677,99 @@ class Gateway:
         notes = [
             m.MemoryNote(
                 id=r.id,
-                text=r.text,
-                private=r.private,
+                kind="specific" if r.kind == "specific" else "private" if r.private else "general",
+                text=None if r.private else r.text,
+                topic=r.topic,
+                label=r.label,
                 source="kamu" if r.source == "kamu" else "user",
                 created=int(r.created),
             )
-            for r in self.memory.all()
+            for r in mem.all()
         ]
-        conn.send(m.Memories(op=msg.op, notes=notes, changed=changed, detail=detail))
+        conn.send(m.Memories(op=msg.op, notes=notes, changed=changed, detail=detail, revealed=revealed))
 
     def _audit_memory(self, conn: Conn, op: str, memory_id: int, **fields: Any) -> None:
+        # The note number only: never a note's text.
         self.audit.record("memory", detail=f"{op} note {memory_id}", socket=conn.kind, peer_uid=conn.peer_uid, **fields)
+
+    def _matched_notes(self, conv: str, mid: str, text: str) -> str | None:
+        if self.memory is None:
+            return None
+        rows = self.memory.match(text)
+        if rows:
+            self.audit.record(
+                "memory_matched",
+                conversation_id=conv,
+                message_id=mid,
+                count=len(rows),
+                detail=" ".join(f"note {r.id}" for r in rows)[:300],
+            )
+        return self.memory.match_block(rows)
+
+    def _leak(self, args: dict[str, Any]) -> str | None:
+        """The label of a private note that appears in an egress call's arguments, if any."""
+        if self.memory is None:
+            return None
+        found = self.memory.leaks(" ".join(_strings(args)))
+        return found[0] if found else None
+
+    def _sensitive(self, qualified: str, args: Any) -> bool:
+        """A call whose arguments hold a private note's text (a private note proposal)."""
+        return qualified == "kamu.remember" and isinstance(args, dict) and args.get("kind") == "private"
+
+    def _redact_exchange(
+        self, exchange: list[dict[str, Any]], secrets: list[str], placeholders: dict[str, str]
+    ) -> list[dict[str, Any]]:
+        """What is stored of an exchange: no revealed private note, no private note proposal's text."""
+        out: list[dict[str, Any]] = []
+        for msg in exchange:
+            item = dict(msg)
+            if item.get("role") == "assistant":
+                for call in item.get("tool_calls") or []:
+                    fn = call.get("function") or {}
+                    q, _ = self.registry.resolve(str(fn.get("name", "")))
+                    try:
+                        args = json.loads(fn.get("arguments") or "{}")
+                    except ValueError:
+                        continue
+                    if q is not None and self._sensitive(q, args) and isinstance(args.get("text"), str):
+                        secrets = [*secrets, args["text"]]
+            out.append(item)
+        if not secrets and not placeholders:
+            return exchange
+        for item in out:
+            if item.get("role") == "tool" and item.get("tool_call_id") in placeholders:
+                item["content"] = placeholders[str(item["tool_call_id"])]
+            elif item.get("role") == "assistant":
+                if isinstance(item.get("content"), str):
+                    item["content"] = redact(item["content"], secrets)
+                calls = []
+                for call in item.get("tool_calls") or []:
+                    fn = dict(call.get("function") or {})
+                    q, _ = self.registry.resolve(str(fn.get("name", "")))
+                    try:
+                        args = json.loads(fn.get("arguments") or "{}")
+                    except ValueError:
+                        args = None
+                    if q is not None and self._sensitive(q, args):
+                        assert isinstance(args, dict)
+                        fn["arguments"] = json.dumps(
+                            {"kind": "private", "label": args.get("label"), "text": "[not kept]"}
+                        )
+                    else:
+                        fn["arguments"] = redact(str(fn.get("arguments") or ""), secrets)
+                    calls.append({**call, "function": fn})
+                if calls:
+                    item["tool_calls"] = calls
+        return out
+
+    def _scrub_private_actions(self) -> None:
+        """Decided approvals keep no private note proposal's text."""
+        for a in self.state.decided_approvals_for("kamu.remember"):
+            args = a.action.get("arguments")
+            if self._sensitive("kamu.remember", args) and isinstance(args, dict) and "text" in args:
+                scrubbed = {"tool": "kamu.remember", "arguments": {"kind": "private", "label": args.get("label")}}
+                self.state.scrub_approval_action(a.approval_id, scrubbed)
 
     def _remember_urls(self, conv: str | None, urls: list[str]) -> None:
         if conv is None or not urls:
@@ -659,7 +808,7 @@ class Gateway:
 
     # ---- tool calls ---------------------------------------------------------------------
 
-    async def _execute(self, conn: Conn, msg: m.UserMessage, call: ToolCall, offered: set[str]) -> str:
+    async def _execute(self, conn: Conn, msg: m.UserMessage, call: ToolCall, offered: set[str]) -> Outcome:
         conv, mid = msg.conversation_id, msg.message_id
         q, spec = self.registry.resolve(call.name)
         tainted = self.state.is_tainted(conv)
@@ -674,6 +823,7 @@ class Gateway:
             tainted=tainted,
             private=private,
             url_known=self._url_known(conv),
+            leak=self._leak,
         )
         tool_label = q if q else f"invalid:{_sha(call.name)[:12]}"
         preview = (json.dumps(d.arguments, ensure_ascii=False) if d.arguments is not None else call.arguments)[:300]
@@ -695,20 +845,38 @@ class Gateway:
         )
         if d.verdict is Verdict.REFUSE or spec is None or d.arguments is None:
             event("refused", detail=d.reason[:200])
-            return wrap_error(q, f"refused: {d.reason}")
+            return Outcome(wrap_error(q, f"refused: {d.reason}"))
         if d.verdict is Verdict.DRAFT:
             event("draft")
-            return self._draft(conn, msg, spec, d.arguments, tainted)
+            return Outcome(self._draft(conn, msg, spec, d.arguments, tainted))
         if d.verdict is Verdict.NEEDS_APPROVAL:
+            why_not = self._recall_problem(spec.qualified, d.arguments)
+            if why_not is not None:
+                event("refused", detail=why_not)
+                return Outcome(wrap_error(q, f"refused: {why_not}"))
             event("approval")
             approval_id, text = self._request_approval(conn, msg, spec, d.arguments, tainted, d.escalated)
             if approval_id is None or self.cfg.gateway.approval_wait <= 0:
-                return text
+                return Outcome(text)
             return await self._await_decision(approval_id, spec, text)
         event("run")
         result = await self._call(spec, d.arguments, conv, mid, d.tier)
         event("done", ok=result.ok, detail=None if result.ok else (result.error_code or "error"))
-        return self._wrap(spec, result, conv)
+        return Outcome(self._wrap(spec, result, conv), result.text if result.ephemeral and result.ok else None)
+
+    def _recall_problem(self, qualified: str, args: dict[str, Any]) -> str | None:
+        """Why a private note can't be asked for, before the user is bothered with an approval."""
+        if qualified != "kamu.recall_private":
+            return None
+        if self.memory is None or not self.memory.private_available:
+            return "private notes are locked (no memory key is set)"
+        row = self.memory.get(int(args.get("id") or 0))
+        if row is None or not row.private:
+            return f"there is no private note {args.get('id')}"
+        if self.cfg.gateway.approval_wait <= 0:
+            # A note is never stored in the conversation, so it can only be shown during a reply.
+            return "private notes can only be shown during a reply that waits for approval (gateway.approval_wait)"
+        return None
 
     async def _call(
         self, spec: ToolSpec, args: dict[str, Any], conv: str | None, mid: str | None, tier: Tier
@@ -743,11 +911,14 @@ class Gateway:
             outcome="ok" if result.ok else (result.error_code or "error"),
             duration_ms=(time.monotonic() - t0) * 1000,
             # What leaves the machine is always recorded: Act calls and egress calls.
-            args=json.dumps(args, ensure_ascii=False)[:4000] if tier is Tier.ACT or egress else None,
+            # A private note's text never is.
+            args=json.dumps(args, ensure_ascii=False)[:4000]
+            if (tier is Tier.ACT or egress) and not self._sensitive(spec.qualified, args)
+            else None,
             host=self._egress_host(spec.qualified, args),
             args_sha256=_sha(json.dumps(args, sort_keys=True)),
             chars=len(result.text),
-            content=result.text[:2000],
+            content=None if result.ephemeral else result.text[:2000],
         )
         return result
 
@@ -762,31 +933,38 @@ class Gateway:
             return (urlsplit(url).hostname or "")[:255] or None
         return None
 
-    async def _await_decision(self, approval_id: str, spec: ToolSpec, pending_text: str) -> str:
+    async def _await_decision(self, approval_id: str, spec: ToolSpec, pending_text: str) -> Outcome:
         """Wait (bounded) for the user to decide, so the reply can go on with the result."""
-        fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        fut: asyncio.Future[Outcome] = asyncio.get_running_loop().create_future()
         self.waiters[approval_id] = fut
         try:
             async with asyncio.timeout(self.cfg.gateway.approval_wait):
                 return await asyncio.shield(fut)
         except TimeoutError:
-            return wrap_result(
-                spec.qualified,
-                f"The user has not decided yet (request {approval_id}). It has NOT run. "
-                "Tell the user it is waiting for their approval; if they approve it later, the result "
-                "will be added to this conversation.",
-                untrusted=False,
-                limit=1000,
+            return Outcome(
+                wrap_result(
+                    spec.qualified,
+                    f"The user has not decided yet (request {approval_id}). It has NOT run. "
+                    "Tell the user it is waiting for their approval; if they approve it later, the result "
+                    "will be added to this conversation.",
+                    untrusted=False,
+                    limit=1000,
+                )
             )
         finally:
             self.waiters.pop(approval_id, None)
 
-    def _deliver(self, stored: StoredApproval, model_text: str, note: str) -> None:
+    def _deliver(self, stored: StoredApproval, outcome: Outcome, note: str) -> None:
         """Hand an approval's outcome to the reply waiting for it, or add it to the conversation."""
         fut = self.waiters.pop(stored.approval_id, None)
         if fut is not None and not fut.done():
-            fut.set_result(model_text)
+            fut.set_result(outcome)
             return
+        if outcome.secret is not None:
+            # Too late for its reply: a private note is never written into the conversation.
+            note = (
+                "[Kamu: a private note was approved after the reply ended, so it was not shown. Ask again to use it.]"
+            )
         self._note(stored, note)
 
     def _wrap(self, spec: ToolSpec, result: ToolResult, conv: str | None) -> str:
@@ -880,6 +1058,9 @@ class Gateway:
             summary = f"Send to the internet with {spec.qualified}: {escalated}"
         elif spec.qualified == "kamu.remember":
             summary = remember_summary(args)
+        elif spec.qualified == "kamu.recall_private":
+            row = self.memory.get(int(args.get("id") or 0)) if self.memory else None
+            summary = recall_summary(args, row.label if row else None)
         else:
             summary = f"Run {spec.qualified}"
         self.state.add_approval(
@@ -904,7 +1085,7 @@ class Gateway:
             tool=spec.qualified,
             tier="act",
             approval_id=approval_id,
-            args=json.dumps(args, ensure_ascii=False)[:4000],
+            args=None if self._sensitive(spec.qualified, args) else json.dumps(args, ensure_ascii=False)[:4000],
             args_sha256=h,
             tainted=tainted,
             reason=escalated,
@@ -1000,12 +1181,13 @@ class Gateway:
             tool = str(stored.action.get("tool"))
             self._deliver(
                 stored,
-                wrap_error(tool, "the user denied this request. It did not run; do not try it again."),
+                Outcome(wrap_error(tool, "the user denied this request. It did not run; do not try it again.")),
                 f"[Kamu: the user denied the request to run {tool}. It did not run.]",
             )
             self.broadcast(m.Notify(kind="action_denied", ref_id=stored.approval_id))
-            return
-        await self._run_approved(conn, stored)
+        else:
+            await self._run_approved(conn, stored)
+        self._scrub_private_actions()
 
     def _reject(self, conn: Conn, approval_id: str, device_id: str, reason: str) -> None:
         self.audit.record(
@@ -1030,14 +1212,18 @@ class Gateway:
         elif self.policy.tier_of(q) not in (Tier.ACT, Tier.READ) or spec is None:
             # Read is here for egress calls that were raised to approval.
             why = "the tool is no longer allowed"
+        elif q in ACT_ONLY and self.policy.tier_of(q) is not Tier.ACT:
+            why = "the tool is no longer allowed"
         elif not isinstance(args, dict):
             why = "invalid stored action"
+        elif q == "kamu.recall_private" and stored.approval_id not in self.waiters:
+            why = "the reply that asked for it has ended"
         if why is not None or spec is None or not isinstance(args, dict):
             self.state.set_approval_state(stored.approval_id, "failed")
             self.audit.record("approved_action_blocked", approval_id=stored.approval_id, tool=q, reason=why)
             self._deliver(
                 stored,
-                wrap_error(q, f"approved, but it did not run: {why}"),
+                Outcome(wrap_error(q, f"approved, but it did not run: {why}")),
                 f"[Kamu: the approved action {q} did not run: {why}.]",
             )
             self.broadcast(m.Notify(kind="action_failed", ref_id=stored.approval_id))
@@ -1045,7 +1231,8 @@ class Gateway:
         result = await self._call(spec, args, stored.conversation_id, stored.message_id, Tier.ACT)
         self.state.set_approval_state(stored.approval_id, "done" if result.ok else "failed")
         wrapped = self._wrap(spec, result, stored.conversation_id)
-        self._deliver(stored, wrapped, f"[Kamu: the approved action {q} ran. Result:]\n{wrapped}")
+        secret = result.text if result.ephemeral and result.ok else None
+        self._deliver(stored, Outcome(wrapped, secret), f"[Kamu: the approved action {q} ran. Result:]\n{wrapped}")
         self.broadcast(m.Notify(kind="action_done" if result.ok else "action_failed", ref_id=stored.approval_id))
 
     def _note(self, stored: StoredApproval, text: str) -> None:

@@ -5,6 +5,35 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+### Added
+- Three kinds of memory note (`docs/memory.md`):
+  - `general`: in every system prompt, as before.
+  - `specific`, with a topic: kept out of the prompt; notes that match the user's own message
+    (SQLite FTS5 with stemming, never tool output) are attached to that message in
+    `<kamu_notes>` tags, up to `memory.match_notes` / `memory.match_chars`. The stored
+    conversation and the system prompt don't change.
+  - `private`, with a label: encrypted at rest (AES-256-GCM, key from the new
+    `memory.key_credential`); the model sees only labels. The new built-in
+    `kamu.recall_private` reads one note, always at Act tier, only during a reply that waits
+    for approval. The note is used for that reply only: the stored exchange gets a
+    placeholder and the reply is redacted. The conversation becomes private.
+- Egress calls whose arguments contain a private note's text, or a number or code from it,
+  need approval in any conversation.
+- `/memory` and `kamu-ctl memory`: `add --specific "<topic>"` / `add --private "<label>"`,
+  `edit`, `move`, `show` (private notes, CLI socket only), `forget`.
+- Audit: `memory_matched` (note numbers attached to a message). Private note text is never
+  recorded, and a decided approval of a private note proposal keeps only its label.
+- Dev mode creates a memory key, enables the memory tools and waits for approvals.
+
+### Changed
+- `kamu.memory_search` no longer returns private notes.
+- The `memory` request's `private`/`public` ops are replaced by `move`; `memories` notes carry
+  `kind`, `topic` and `label` (private notes have no `text`).
+- The state database migrates 0.4.0 notes: private ones get the label "private note N" and are
+  encrypted when the gateway first starts with a key.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

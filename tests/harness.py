@@ -22,6 +22,7 @@ from kamu.gateway.core import Gateway
 from .helpers.keys import TestDevice, write_registry
 
 TOKEN = "test-token-123"
+MEMORY_KEY = "11" * 32  # hex; used only when a test sets memory.key_credential
 
 POLICY: dict[str, Any] = {
     "version": 1,
@@ -126,6 +127,8 @@ async def harness(
     creds.mkdir(exist_ok=True, mode=0o700)
     (creds / "mail-token").write_text(TOKEN)
     (creds / "mail-token").chmod(0o600)
+    (creds / "memory-key").write_text(MEMORY_KEY)
+    (creds / "memory-key").chmod(0o600)
     phone = TestDevice.new("phone")
     write_registry(tmp / "devices.json", [phone, TestDevice.new("old", revoked=True)])
     (tmp / "prompt.md").write_text("You are a test assistant.")

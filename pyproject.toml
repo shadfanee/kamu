@@ -1,6 +1,6 @@
 [project]
 name = "kamu"
-version = "0.4.0"
+version = "0.5.0"
 description = "A small, strict agent harness for local models and MCP tools"
 authors = [
     { name = "shadfanee", email = "63673075+shadfanee@users.noreply.github.com" }
