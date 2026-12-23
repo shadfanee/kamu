@@ -68,15 +68,16 @@ STYLE = Style.from_dict(
         "status.warn": render.WARN,
         "status.err": render.ERR,
         "status.muted": "#808080",
-        "menu.title": f"{render.WARN} bold",
-        "menu.tool": f"{render.ACCENT} bold",
-        "menu.args": "#a0a0a0",
-        "menu.warn": render.WARN,
-        "menu.add": render.OK,
-        "menu.del": render.ERR,
-        "menu.selected": f"{render.ACCENT} bold",
-        "menu.option": "",
-        "menu.hint": "#808080",
+        # Not "menu.*": prompt_toolkit's own "menu" style has a gray background, which these would inherit.
+        "approval.title": f"{render.WARN} bold",
+        "approval.tool": f"{render.ACCENT} bold",
+        "approval.args": "",
+        "approval.warn": render.WARN,
+        "approval.add": render.OK,
+        "approval.del": render.ERR,
+        "approval.selected": f"{render.ACCENT} bold",
+        "approval.option": "",
+        "approval.hint": "#808080",
     }
 )
 
@@ -462,38 +463,41 @@ class TuiUI:
         req = self.queue[0]
         tool = clean(str((req.get("action") or {}).get("tool", "?")))
         out: StyleAndTextTuples = [
-            ("class:menu.title", "Approve this action?"),
-            ("class:menu.hint", f"   ({len(self.queue)} waiting)\n" if len(self.queue) > 1 else "\n"),
+            ("class:approval.title", "Approve this action?"),
+            ("class:approval.hint", f"   ({len(self.queue)} waiting)\n" if len(self.queue) > 1 else "\n"),
             ("", "\n"),
             ("", "Kamu wants to run "),
-            ("class:menu.tool", tool),
+            ("class:approval.tool", tool),
             ("", "\n"),
         ]
         if tool == render.CHANGE_TOOL:
             # The full diff is in the scrollback card above; the menu shows its start.
-            styles = {"add": "class:menu.add", "del": "class:menu.del", "warn": "class:menu.warn"}
+            styles = {"add": "class:approval.add", "del": "class:approval.del", "warn": "class:approval.warn"}
             for kind, line in render.change_lines(req, 16):
-                out.append((styles.get(kind, "class:menu.args"), f"  {line}\n"))
+                out.append((styles.get(kind, "class:approval.args"), f"  {line}\n"))
         else:
             for line in render.action_json(req, max_lines=10).split("\n"):
-                out.append(("class:menu.args", f"  {line}\n"))
+                out.append(("class:approval.args", f"  {line}\n"))
         why = render.approval_reason(req)
         if why:
-            out.append(("class:menu.warn", f"Why you're asked: {why}\n"))
+            out.append(("class:approval.warn", f"Why you're asked: {why}\n"))
         if req.get("tainted"):
             out.append(
-                ("class:menu.warn", "⚠ This conversation has read untrusted content (an email or a web page).\n")
+                ("class:approval.warn", "⚠ This conversation has read untrusted content (an email or a web page).\n")
             )
-            out.append(("class:menu.warn", "  Check that this is really what you asked for.\n"))
+            out.append(("class:approval.warn", "  Check that this is really what you asked for.\n"))
         out.append(("", "\n"))
         for i, label in enumerate(("Yes, run it", "No, don't run it")):
             sel = i == self.choice
             out.append(
-                ("class:menu.selected" if sel else "class:menu.option", f"{'❯' if sel else ' '} {i + 1}. {label}")
+                (
+                    "class:approval.selected" if sel else "class:approval.option",
+                    f"{'❯' if sel else ' '} {i + 1}. {label}",
+                )
             )
             out.append(("", "\n"))
         out.append(("", "\n"))
-        out.append(("class:menu.hint", "↑/↓ choose · enter confirm · esc decide later (/approvals)"))
+        out.append(("class:approval.hint", "↑/↓ choose · enter confirm · esc decide later (/approvals)"))
         return out
 
     def _focus_menu(self) -> None:

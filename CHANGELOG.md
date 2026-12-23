@@ -5,6 +5,10 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+### Fixed
+- kamu-chat: the approval menu no longer has a gray background that made its text hard to read,
+  and the command or arguments to approve are shown in the terminal's normal text color.
+
 ## [0.9.0] - 2026-12-22
 
 ### Added

@@ -11,11 +11,12 @@ import pytest
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.styles import default_ui_style, merge_styles
 
 from kamu.cli import render
 from kamu.cli.chat import Chat
 from kamu.cli.client import KamuClient
-from kamu.cli.tui import TuiUI
+from kamu.cli.tui import STYLE, TuiUI
 
 from .harness import harness
 
@@ -57,6 +58,20 @@ def test_split_blocks_keeps_code_fences_whole() -> None:
         done, buf = render.split_blocks(buf)
         got += done
     assert [*got, buf] == ["para *a*", "- x\n- y", "```py\nz = 1\n\nw = 2\n```", "end"]
+
+
+def test_approval_menu_has_no_background() -> None:
+    """prompt_toolkit's default styles (such as "menu") must not leak a background into the menu."""
+    ui = TuiUI("sock", color=True)
+    ui.queue = [
+        {"approval_id": "a", "action": {"tool": "term.run", "args": {"command": "ls"}}, "tainted": True},
+        {"approval_id": "b"},
+    ]
+    merged = merge_styles([default_ui_style(), STYLE])
+    styles = {frag[0] for frag in ui._menu()}
+    assert "class:approval.selected" in styles
+    for style in styles:
+        assert not merged.get_attrs_for_style_str(style).bgcolor, style
 
 
 def test_banner_has_logo_and_facts() -> None:
