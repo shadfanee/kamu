@@ -59,17 +59,18 @@ THEME = Theme(
     }
 )
 
-# A robot, cut out of a field of dots (each character is 2x4 dots).
+# "KAMU" in half blocks, in a field of dots.
 LOGO = (
-    "⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠉⠉⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿",
-    "⣿⣿⣿⣿⣿⡿⠟⠛⠛⠛⠃⠘⠛⠛⠛⠻⢿⣿⣿⣿⣿⣿",
-    "⣿⣿⣿⡟⢻⠀⠀⣤⣤⠀⠀⠀⠀⣤⣤⠀⠀⡟⢻⣿⣿⣿",
-    "⣿⣿⣿⡇⢸⠀⠀⠛⠛⠀⠀⠀⠀⠛⠛⠀⠀⡇⢸⣿⣿⣿",
-    "⣿⣿⣿⣿⣿⣄⡀⠀⠀⠉⠉⠉⠉⠀⠀⢀⣠⣿⣿⣿⣿⣿",
-    "⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿",
+    "⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿",
+    "⣿⣿⣿⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⣿⣿⣿",
+    "⣿⣿⣿ █▄▀ ▄▀█ █▀▄▀█ █ █ ⣿⣿⣿",
+    "⣿⣿⣿ █ █ █▀█ █ ▀ █ █▄█ ⣿⣿⣿",
+    "⣿⣿⣿⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣿⣿⣿",
+    "⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿",
 )
-# Its colors, from the middle outwards.
-GLOW = ("#f0c38a", "#ec9a86", "#d9738f", "#b2569a", "#83459a", "#5b3a86")
+# The letters' colors from left to right, and the dots' from the middle outwards.
+LETTERS = ("#f0c38a", "#f0a98a", "#ec8f8c", "#dc7c9c", "#c97fc4", "#b99cf5")
+DOTS = ("#a04f93", "#83459a", "#6a3f90", "#4f3878")
 
 
 class _Heading(Heading):
@@ -166,34 +167,34 @@ def split_blocks(buf: str) -> tuple[list[str], str]:
 
 
 def logo() -> Text:
-    """The robot, glowing from the middle outwards."""
+    """The name in a warm gradient, in a field of dots that fades outwards."""
     out = Text(no_wrap=True)
-    mid_x, mid_y = (len(LOGO[0]) - 1) / 2, (len(LOGO) - 1) / 2
+    width = len(LOGO[0])
+    mid_x, mid_y = (width - 1) / 2, (len(LOGO) - 1) / 2
     for y, row in enumerate(LOGO):
         for x, ch in enumerate(row):
-            far = math.hypot((x - mid_x) / mid_x, (y - mid_y) / mid_y) / math.sqrt(2)
-            out.append(ch, style=GLOW[min(len(GLOW) - 1, int(far * len(GLOW)))])
+            if ch in "█▀▄":
+                out.append(ch, style=LETTERS[x * len(LETTERS) // width])
+            else:
+                far = math.hypot((x - mid_x) / mid_x, (y - mid_y) / mid_y) / math.sqrt(2)
+                out.append(ch, style=DOTS[min(len(DOTS) - 1, int(far * len(DOTS)))])
         if y < len(LOGO) - 1:
             out.append("\n")
     return out
 
 
 def banner(info: dict[str, Any], width: int, color: bool = True) -> str:
-    """The header bar: the robot, the name and version, and the session facts."""
+    """The header bar: the logo, the version, the model and the main keys."""
     model = clean(str(info.get("model_id") or "unknown"))
     limit = info.get("context_limit")
     if isinstance(limit, int):
         model += f" · {human_tokens(limit)} context"
-    approve = "here or on your phone" if info.get("local_approvals") else "on your phone"
     text = Text.assemble(
         ("Kamu ", "bold"),
         (f" v{clean(str(info.get('version', '?')))} ", f"{ACCENT} on {CHIP}"),
-        ("\nYour assistant, on this machine\n\n", OK),
-        ("Model    ", MUTED),
+        ("\n\nModel  ", MUTED),
         (model, ""),
-        ("\nApprove  ", MUTED),
-        (approve, ""),
-        ("\n/help", ACCENT),
+        ("\n\n/help", ACCENT),
         (" commands   ", MUTED),
         ("?", ACCENT),
         (" shortcuts   ", MUTED),
@@ -201,7 +202,7 @@ def banner(info: dict[str, Any], width: int, color: bool = True) -> str:
         (" interrupt", MUTED),
     )
     bar = Table.grid(padding=(0, 3, 0, 0))
-    if width >= 72:  # no room for the robot in a narrow window
+    if width >= 72:  # no room for the logo in a narrow window
         bar.add_row(logo(), text)
     else:
         bar.add_row(text)

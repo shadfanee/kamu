@@ -55,9 +55,9 @@ PLACEHOLDER = 'Ask Kamu anything, e.g. "anything important in my email today?"'
 
 STYLE = Style.from_dict(
     {
-        "border": render.ACCENT_DIM,
+        "border": "#ffffff",
         "border.approval": render.WARN,
-        "prompt": f"{render.ACCENT} bold",
+        "prompt": "#ffffff bold",
         "placeholder": "#7d8096 italic",
         "hint": render.MUTED,
         "spinner": render.ACCENT,

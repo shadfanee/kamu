@@ -6,10 +6,11 @@ Deployments pin a tag; read this before bumping.
 ## [Unreleased]
 
 ### Changed
-- kamu-chat has a new look: a slate background, a header bar across the window with a dotted
-  robot, violet accents, and a highlighted choice in the approval menu. The terminal's own
+- kamu-chat has a new look: a slate background, a header bar across the window with "KAMU"
+  in a field of dots, a white input box, violet accents, and a highlighted choice in the approval menu. The terminal's own
   colors come back when it closes; terminals that can't report theirs keep them, and
-  `--no-color` or `NO_COLOR` turns all of it off. The header no longer shows the socket path.
+  `--no-color` or `NO_COLOR` turns all of it off. The header shows the version, the
+  model and the main keys only.
 
 ### Fixed
 - kamu-chat: the approval menu no longer has a gray background that made its text hard to read,

@@ -86,7 +86,7 @@ INFO = {"version": "9.9", "model_id": "m", "context_limit": 32768, "local_approv
 def test_banner_has_logo_and_facts() -> None:
     out = plain(render.banner(INFO, 80))
     assert all(row in out for row in render.LOGO)
-    assert "v9.9" in out and "32k context" in out and "here or on your phone" in out
+    assert "v9.9" in out and "m · 32k context" in out
 
 
 @pytest.mark.parametrize("width", [40, 71, 72, 200])
