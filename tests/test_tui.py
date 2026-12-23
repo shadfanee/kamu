@@ -21,7 +21,7 @@ from kamu.cli import render
 from kamu.cli.chat import Chat
 from kamu.cli.client import KamuClient
 from kamu.cli.termcolors import terminal_colors
-from kamu.cli.tui import STYLE, TuiUI
+from kamu.cli.tui import CLEAR, STYLE, TuiUI, run_tui
 
 from .harness import harness
 
@@ -175,6 +175,29 @@ async def run_app(tmp_path: Path, keys: Callable[[Recorder, object], object], **
             reader.cancel()
         await client.close()
         return ui
+
+
+async def test_starts_on_an_empty_terminal(tmp_path: Path) -> None:
+    class Out(DummyOutput):
+        def __init__(self) -> None:
+            self.wrote: list[str] = []
+
+        def write(self, data: str) -> None:
+            self.wrote.append(data)
+
+        def write_raw(self, data: str) -> None:
+            self.wrote.append(data)
+
+    out = Out()
+    async with harness(tmp_path) as h:
+        client = await KamuClient.connect(str(h.rt.cli_socket))
+        with create_pipe_input() as inp, create_app_session(input=inp, output=out):
+            run = asyncio.create_task(run_tui(client, "test.sock"))
+            await until(lambda: any(render.LOGO[2][4:21] in x for x in ["".join(out.wrote)]))
+            inp.send_text("\x04")  # ctrl+d: leave
+            await asyncio.wait_for(run, 10)
+        await client.close()
+    assert out.wrote[0] == CLEAR and out.wrote.count(CLEAR) == 1
 
 
 async def test_app_chat_renders_markdown(tmp_path: Path) -> None:

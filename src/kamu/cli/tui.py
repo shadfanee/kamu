@@ -47,6 +47,7 @@ from kamu.cli.termcolors import terminal_colors
 
 # Printed entries kept for redrawing after a resize, and how long the size must
 # stay the same before redrawing.
+CLEAR = "\x1b[H\x1b[2J\x1b[3J"  # the screen and its scrollback
 MAX_TRANSCRIPT = 2000
 RESIZE_SETTLE = 0.15
 
@@ -174,7 +175,7 @@ class TuiUI:
 
         def redraw() -> None:
             out = app.output
-            out.write_raw("\x1b[H\x1b[2J\x1b[3J")
+            out.write_raw(CLEAR)
             w = int(out.get_size().columns)
             for make in self.transcript:
                 print_to(out, ANSI(make(w) + "\n"), STYLE, color_depth=_color_depth())
@@ -789,6 +790,9 @@ async def run_tui(client: KamuClient, socket: str, color: bool = True) -> None:
     themed = color and _color_depth() is not ColorDepth.MONOCHROME
     try:
         with terminal_colors(render.FG, render.BG) if themed else contextlib.nullcontext():
+            # Start on an empty terminal: nothing from before kamu-chat stays above it.
+            app.output.write_raw(CLEAR)
+            app.output.flush()
             await app.run_async()
     finally:
         reader.cancel()
