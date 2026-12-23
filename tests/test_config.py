@@ -8,7 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from kamu.config.load import ConfigError, check_host, config_warnings, load_config, parse_config
-from kamu.config.schema import KamuConfig
+from kamu.config.schema import KamuConfig, ModelCfg
 
 from .conftest import EXAMPLES
 
@@ -253,3 +253,14 @@ def test_hardening_args_rendered_and_overridable() -> None:
     data["model"]["server"]["hardening_args"] = ["--agent"]
     with pytest.raises(ValidationError):
         KamuConfig.model_validate(data)
+
+
+@pytest.mark.parametrize("name", ["local-model", "llama3:8b", "org/model", "hf.co/org/model-GGUF:Q4_K_M"])
+def test_model_ids_of_common_servers(name: str) -> None:
+    assert ModelCfg(id=name).id == name
+
+
+@pytest.mark.parametrize("name", ["", "/model", "a b", 'a"b', "a\nb", "a\\b", "a{b}", "a$b", "x" * 129])
+def test_model_ids_that_could_break_generated_files(name: str) -> None:
+    with pytest.raises(ValidationError):
+        ModelCfg(id=name)

@@ -543,7 +543,8 @@ class ModelServer(_Model):
 
 class ModelCfg(_Model):
     backend: Literal["openai", "llama-swap"] = "llama-swap"
-    id: Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]{1,64}$")] = "default"
+    # "/" and ":" as in "org/model" and "llama3:8b"; nothing that could break out of the quoted YAML key.
+    id: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")] = "default"
     # Defaults to http://<network.llama_swap_listen> for the llama-swap backend.
     base_url: str | None = None
     context_window: Annotated[int, Field(ge=512)] = 8192

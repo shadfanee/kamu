@@ -5,6 +5,8 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-22
+
 ### Changed
 - kamu-chat has a new look: a slate background, a header bar across the window with "KAMU"
   in a field of dots, a white input box, violet accents, and a highlighted choice in the approval menu. The terminal's own
@@ -15,6 +17,8 @@ Deployments pin a tag; read this before bumping.
 ### Fixed
 - kamu-chat: the approval menu no longer has a gray background that made its text hard to read,
   and the command or arguments to approve are shown in the terminal's normal text color.
+- `model.id` accepts `:` and `/`, and up to 128 characters, so names such as Ollama's `llama3:8b`
+  and `org/model` work.
 
 ## [0.9.0] - 2026-12-22
 

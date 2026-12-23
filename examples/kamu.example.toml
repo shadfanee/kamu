@@ -254,7 +254,7 @@ cpu_quota = "400%"
 # "llama-swap" (reports asleep/waking/ready and can unload) or "openai"
 # (any OpenAI-compatible endpoint: llama-server, Ollama, vLLM, LM Studio).
 backend = "llama-swap"
-# Model id sent in requests; also the llama-swap model key.
+# Model id sent in requests; also the llama-swap model key. "llama3:8b" and "org/model" are fine.
 id = "local-model"
 # Defaults to http://<network.llama_swap_listen> for the llama-swap backend.
 # base_url = "http://127.0.0.1:5790"
