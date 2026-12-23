@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,12 @@ MEM_POLICY: dict[str, Any] = {
 }
 KEYED = {"memory": {"key_credential": "memory-key"}}
 SECRET = "Student number 4821-3390."
+
+
+def _leaks(text: str) -> bool:
+    """The secret's value, however it's written. (Its digits alone also turn up by chance
+    in hashes, ids and ciphertext.)"""
+    return re.search(r"4821\W?3390", text) is not None
 
 
 def _key() -> NoteKey:
@@ -86,7 +93,7 @@ def test_kinds_are_stored_as_intended(tmp_path: Path) -> None:
     p, _ = mem.add(SECRET, kind="private", label="student number", source="user")
     assert (g.kind, s.kind, s.topic, p.kind, p.label) == ("general", "specific", "kamu", "private", "student number")
     raw = sqlite3.connect(tmp_path / "state.db").execute("SELECT text FROM memories WHERE id = ?", (p.id,)).fetchone()
-    assert raw[0].startswith("v1:") and "4821" not in raw[0]  # encrypted at rest
+    assert raw[0].startswith("v1:") and not _leaks(raw[0])  # encrypted at rest
     assert mem.reveal(p.id) == SECRET
     # The same text is kept once, whatever its kind (private notes are compared decrypted).
     again, new = mem.add(SECRET.upper(), source="user")
@@ -195,7 +202,7 @@ def test_prompt_block(tmp_path: Path) -> None:
     assert "- Prefers short answers." in block and "Old note" not in block
     assert "1 older note is not shown" in block
     assert "1 note on specific topics" in block and "Uses uv" not in block
-    assert f"[{p.id}] student number" in block and "4821" not in block
+    assert f"[{p.id}] student number" in block and not _leaks(block)
     assert "student number" not in (mem.prompt_block(search_tool=True, recall_tool=False) or "")
 
 
@@ -229,7 +236,7 @@ async def test_builtin_tools(tmp_path: Path) -> None:
     r = await p.call("recall_private", {"id": 1, "reason": "form"}, 5)
     assert r.ok and r.private and r.ephemeral and r.text == SECRET
     r = await p.call("memory_search", {"query": "student number"}, 5)
-    assert r.ok and "4821" not in r.text and not r.private
+    assert r.ok and not _leaks(r.text) and not r.private
     r = await p.call("recall_private", {"id": 7, "reason": "x"}, 5)
     assert not r.ok
 
@@ -360,11 +367,11 @@ async def test_private_proposal_leaves_no_text_behind(tmp_path: Path) -> None:
         assert row.sealed and _gw_mem(h).reveal(row.id) == SECRET
         # Not in the audit log's tool events, the stored approval or the stored history.
         tool_events = [e for e in h.gw.audit.query(limit=200) if e["event"] != "request"]
-        assert "4821" not in json.dumps(tool_events)
+        assert not _leaks(json.dumps(tool_events))
         stored = h.gw.state.get_approval(req["approval_id"])
-        assert stored is not None and "4821" not in json.dumps(stored.action)
+        assert stored is not None and not _leaks(json.dumps(stored.action))
         history = h.gw.state.context("c1", 100_000, 100, 7)
-        assert "4821" not in json.dumps(history[1:])  # [0] is the user's own message
+        assert not _leaks(json.dumps(history[1:]))  # [0] is the user's own message
 
 
 async def test_cli_memory_requests(tmp_path: Path) -> None:
@@ -403,7 +410,7 @@ async def test_cli_memory_requests(tmp_path: Path) -> None:
             "edit note 1",
             "forget note 1",
         ]
-        assert "4821" not in json.dumps(h.gw.audit.query(limit=200))
+        assert not _leaks(json.dumps(h.gw.audit.query(limit=200)))
         main = await h.connect("main")
         await main.send({"type": "memory", "op": "show", "id": 2})
         assert (await main.wait_for("error"))["code"] == "forbidden"
@@ -446,7 +453,7 @@ async def test_recall_private_reveals_for_one_reply(tmp_path: Path) -> None:
         c = await h.connect()
         await ask(c, "hello", message="m0")
         system = h.fm.requests[-1]["messages"][0]["content"]
-        assert f"[{row.id}] student number" in system and "4821" not in system
+        assert f"[{row.id}] student number" in system and not _leaks(system)
         ev = await _ask_with_decision(
             c, f'/tool kamu__recall_private {{"id": {row.id}, "reason": "the form asks for it"}}', "approve"
         )
@@ -456,12 +463,12 @@ async def test_recall_private_reveals_for_one_reply(tmp_path: Path) -> None:
         assert tool_msg["role"] == "tool" and SECRET in tool_msg["content"]  # the model saw it in this reply
         assert h.gw.state.is_private("c1")
         history = h.gw.state.context("c1", 100_000, 100, 7)
-        assert "4821" not in json.dumps(history)
+        assert not _leaks(json.dumps(history))
         assert any("was not kept" in str(m.get("content")) for m in history)
-        assert "4821" not in json.dumps(h.gw.audit.query(limit=200))
+        assert not _leaks(json.dumps(h.gw.audit.query(limit=200)))
         # The next turn doesn't carry it, and web calls now ask first.
         ev = await ask(c, '/tool web__search {"query": "x"}', message="m2")
-        assert "4821" not in json.dumps(h.fm.requests[-1]["messages"])
+        assert not _leaks(json.dumps(h.fm.requests[-1]["messages"]))
         assert _approvals(ev) and web.calls == []
 
 
