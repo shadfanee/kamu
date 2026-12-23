@@ -5,6 +5,10 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+### Added
+- `/context` in kamu-chat: what the model is sent and how much room each part takes;
+  `/context full` also shows the text (`context_request` on the CLI socket).
+
 ## [0.9.1] - 2026-12-22
 
 ### Changed

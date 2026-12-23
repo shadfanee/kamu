@@ -31,6 +31,7 @@ COMMANDS: tuple[tuple[str, str], ...] = (
     ("/approvals", "decide actions waiting for approval"),
     ("/memory", "notes Kamu keeps about you (/memory help)"),
     ("/stop", "stop all tools now"),
+    ("/context", "what the model is sent, and how much room it takes"),
     ("/compact", "summarise the older part of this conversation"),
     ("/new", "start a new conversation"),
     ("/clear", "clear the screen and start a new conversation"),
@@ -149,6 +150,8 @@ class Chat:
                 self.ui.notice(f"error: {code}{detail}", "err")
         elif t == "memories":
             self.ui.lines(memory_rows(msg))
+        elif t == "context":
+            self.ui.lines(context_rows(msg))
         elif t == "approval_request":
             if msg.get("conversation_id") != self.conversation:
                 return  # Act requests are broadcast to every client; show only this conversation's.
@@ -256,6 +259,12 @@ class Chat:
                 self.ui.approval(req)
         elif line == "/memory" or line.startswith("/memory "):
             await self.memory(line.removeprefix("/memory").strip())
+        elif line in ("/context", "/context full"):
+            await self.client.send(
+                {"type": "context_request", "conversation_id": self.conversation, "full": line.endswith(" full")}
+            )
+        elif line.startswith("/context "):
+            self.ui.notice("Use /context for the sizes, or /context full for the text as well.")
         elif line == "/compact":
             self.ui.notice("Summarising the older part of this conversation…")
             await self.client.send({"type": "compact", "conversation_id": self.conversation})
@@ -351,6 +360,54 @@ def memory_rows(msg: dict[str, Any]) -> list[tuple[str, str]]:
                 body = clean(str(n.get("text")))
             suffix = "  (from Kamu)" if n.get("source") == "kamu" else ""
             rows.append(("", f"{n.get('id'):>4}. {body}{suffix}"))
+    return rows
+
+
+_PARTS = {
+    "instructions": "Instructions",
+    "summary": "Summary of older messages",
+    "notes": "Notes about you",
+    "date": "Today's date",
+    "tools": "Tool descriptions",
+    "user": "Your messages",
+    "assistant": "Kamu's replies and calls",
+    "tool": "Tool results",
+}
+_ROLES = {"user": "You", "assistant": "Kamu", "tool": "Tool result"}
+
+
+def context_rows(msg: dict[str, Any]) -> list[tuple[str, str]]:
+    """The answer to ``/context``: with ``full`` the text first, then the sizes."""
+    parts = [p for p in msg.get("parts") or [] if isinstance(p, dict)]
+    used, limit = int(msg.get("used") or 0), int(msg.get("limit") or 0)
+    rows: list[tuple[str, str]] = []
+
+    def section(title: str, text: Any) -> None:
+        rows.append(("bold", f"── {title} ──"))
+        rows.append(("", clean(str(text)).strip() + "\n"))
+
+    messages = msg.get("messages")
+    if messages is not None:
+        for p in parts:
+            if p.get("text"):
+                section(_PARTS.get(str(p.get("name")), "Other"), p["text"])
+        for x in messages:
+            section(_ROLES.get(str(x.get("role")), "Other"), x.get("text"))
+    pct = f" ({round(used * 100 / limit)}%)" if limit else ""
+    head = f"Context: about {render.human_tokens(used)} of {render.human_tokens(limit)} tokens used{pct}"
+    rows.append(("bold", head))
+    most = max([int(p.get("tokens") or 0) for p in parts], default=0) or 1
+    for p in parts:
+        n = int(p.get("tokens") or 0)
+        name = _PARTS.get(str(p.get("name")), "Other")
+        if p.get("count") is not None:
+            name += f" ({p['count']})"
+        rows.append(("", f"  {name:<32} {render.human_tokens(n):>6}  {'█' * max(1, round(n * 20 / most))}"))
+    left_out = int(msg.get("left_out") or 0)
+    if left_out:
+        rows.append(("warn", f"  {left_out} older messages no longer fit and are not sent. /compact summarises them."))
+    if messages is None:
+        rows.append(("muted", "  /context full shows the text itself."))
     return rows
 
 

@@ -114,6 +114,18 @@ def _clip_text(text: Any, limit: int) -> str:
     return escape_tags(t)
 
 
+PromptPart = Literal["instructions", "summary", "notes", "date"]
+
+
+def _shown(msg: dict[str, Any]) -> str:
+    """A stored message as ``/context full`` shows it."""
+    lines = [str(msg["content"])] if msg.get("content") else []
+    for call in msg.get("tool_calls") or []:
+        fn = call.get("function") or {}
+        lines.append(f"[calls {fn.get('name')} {fn.get('arguments')}]")
+    return "\n".join(lines)
+
+
 def _transcript(previous: str | None, exchanges: list[tuple[int, list[dict[str, Any]], int]]) -> str:
     """The exchanges to summarise, as plain text. Stored messages are already redacted."""
     lines: list[str] = []
@@ -323,6 +335,8 @@ class Gateway:
                 self._memory_request(conn, msg)
             case m.Compact():
                 self._spawn(self._compact_now(conn, msg.conversation_id))
+            case m.ContextRequest():
+                conn.send(self._context_view(conn, msg))
 
     def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(coro)
@@ -693,21 +707,71 @@ class Gateway:
         return base_cost + estimate_tokens(sum(len(json.dumps(x, ensure_ascii=False)) for x in carried))
 
     def _system_prompt(self, offered: set[str], conv: str | None = None) -> str:
-        parts = [self.system_prompt.rstrip()]
+        parts = self._prompt_parts(offered, conv)
+        if len(parts) == 1:
+            return self.system_prompt
+        return "\n\n".join(text for _, text in parts) + "\n"
+
+    def _prompt_parts(self, offered: set[str], conv: str | None) -> list[tuple[PromptPart, str]]:
+        parts: list[tuple[PromptPart, str]] = [("instructions", self.system_prompt.rstrip())]
         summary = self.state.summary(conv) if conv is not None else None
         if summary is not None:
-            parts.append(self._summary_block(*summary))
+            parts.append(("summary", self._summary_block(*summary)))
         if self.memory is not None and self.cfg.memory.prompt_chars > 0:
             notes = self.memory.prompt_block(
                 search_tool="kamu.memory_search" in offered, recall_tool="kamu.recall_private" in offered
             )
             if notes:
-                parts.append(notes)
+                parts.append(("notes", notes))
         if self.cfg.locale.date_in_prompt:
-            parts.append(today_note(self.cfg.locale, self.clock, "kamu.current_time" in offered))
-        if len(parts) == 1:
-            return self.system_prompt
-        return "\n\n".join(parts) + "\n"
+            parts.append(("date", today_note(self.cfg.locale, self.clock, "kamu.current_time" in offered)))
+        return parts
+
+    # ---- /context ---------------------------------------------------------------------
+
+    def _context_view(self, conn: Conn, msg: m.ContextRequest) -> m.ContextView:
+        """What ``_reply`` would send next in this conversation, before the new message."""
+        conv, limit = msg.conversation_id, self.cfg.context_max_tokens
+        offered = [] if self.state.stopped else self.registry.offered(self._toolset_for(conn))
+        names = {s.qualified for s in offered}
+        tools = [s.openai() for s in offered]
+        base_cost = estimate_tokens(len(self._system_prompt(names, conv)) + len(json.dumps(tools)))
+        c = self.cfg.context
+        history = self.state.context(conv, max(0, limit - base_cost), c.max_turns, c.max_age_days)
+        stored = sum(len(msgs) for _, msgs, _ in self.state.live_exchanges(conv, c.max_age_days))
+
+        parts = [
+            m.ContextPart(name=name, tokens=estimate_tokens(len(text)), text=text if msg.full else None)
+            for name, text in self._prompt_parts(names, conv)
+        ]
+        if tools:
+            text = json.dumps(tools, indent=2, ensure_ascii=False) if msg.full else None
+            parts.append(
+                m.ContextPart(name="tools", tokens=estimate_tokens(len(json.dumps(tools))), count=len(tools), text=text)
+            )
+        roles: tuple[Literal["user", "assistant", "tool"], ...] = ("user", "assistant", "tool")
+        sizes = [(str(x.get("role")), len(json.dumps(x, ensure_ascii=False))) for x in history]
+        for role in roles:
+            chars = [n for r, n in sizes if r == role]
+            if chars:
+                parts.append(m.ContextPart(name=role, tokens=estimate_tokens(sum(chars)), count=len(chars)))
+        view = m.ContextView(
+            conversation_id=conv,
+            used=base_cost + estimate_tokens(sum(n for _, n in sizes)),
+            limit=limit,
+            left_out=stored - len(history),
+            parts=parts,
+            messages=[m.ContextMessage(role=str(x.get("role")), text=_shown(x)) for x in history] if msg.full else None,
+        )
+        # One line of the protocol has a maximum size: then the oldest messages' text goes first.
+        over = len(m.encode(view)) - m.MAX_LINE_BYTES
+        for i, item in enumerate(view.messages or []):
+            if over <= 0:
+                break
+            short = m.ContextMessage(role=item.role, text="[too much text to show here]")
+            over -= len(m.encode(item)) - len(m.encode(short))
+            view.messages[i] = short  # type: ignore[index]
+        return view
 
     # ---- auto-compact -----------------------------------------------------------------
 

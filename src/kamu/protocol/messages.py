@@ -114,6 +114,15 @@ class Compact(_In):
     conversation_id: Id
 
 
+class ContextRequest(_In):
+    """What the next request to the model will carry (``/context``). CLI socket only.
+    ``full``: with the text itself, not only the sizes."""
+
+    type: Literal["context_request"]
+    conversation_id: Id
+    full: bool = False
+
+
 class Cancel(_In):
     """Cancel the in-flight reply for a message (e.g. Ctrl-C in kamu-chat)."""
 
@@ -134,6 +143,7 @@ Inbound = Annotated[
     | LocalApproval
     | MemoryRequest
     | Compact
+    | ContextRequest
     | Cancel,
     Field(discriminator="type"),
 ]
@@ -151,7 +161,7 @@ APP_TYPES = frozenset(
         "cancel",
     }
 )
-CLI_ONLY_TYPES = frozenset({"resume", "audit_request", "local_approval", "memory", "compact"})
+CLI_ONLY_TYPES = frozenset({"resume", "audit_request", "local_approval", "memory", "compact", "context_request"})
 
 
 # ---- kamu -> client ---------------------------------------------------------
@@ -310,6 +320,36 @@ class Memories(_Out):
     revealed: str | None = None
 
 
+class ContextPart(_Out):
+    """One part of a request: its estimated tokens, how many items it has (tools,
+    messages) and, if asked for, its text."""
+
+    name: Literal["instructions", "summary", "notes", "date", "tools", "user", "assistant", "tool"]
+    tokens: int
+    count: int | None = None
+    text: str | None = None
+
+
+class ContextMessage(_Out):
+    role: str
+    text: str
+
+
+class ContextView(_Out):
+    """CLI socket only: what the next request to the model carries before the new
+    message. ``used`` and ``limit`` as in ``message_done``. ``left_out``: stored
+    messages that no longer fit and are not sent. ``messages`` (with ``full``):
+    the conversation, oldest first; private notes were never stored in it."""
+
+    type: Literal["context"] = "context"
+    conversation_id: str
+    used: int
+    limit: int
+    left_out: int = 0
+    parts: list[ContextPart]
+    messages: list[ContextMessage] | None = None
+
+
 Outbound = (
     Status
     | System
@@ -323,6 +363,7 @@ Outbound = (
     | Error
     | Audit
     | Memories
+    | ContextView
 )
 
 

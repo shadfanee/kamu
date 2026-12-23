@@ -167,6 +167,30 @@ the summary could not be written), or `error {code: "busy"}` while a reply
 to that conversation is running. On the main socket it gets
 `error {code: "forbidden"}`.
 
+### `context_request` (CLI socket only)
+
+```json
+{"type": "context_request", "conversation_id": "c-7f3a", "full": false}
+```
+
+Asks what the next request to the model will carry before the new message
+(`/context` in kamu-chat). Answered with `context`:
+
+```json
+{"type": "context", "conversation_id": "c-7f3a", "used": 4210, "limit": 32768, "left_out": 0,
+ "parts": [{"name": "instructions", "tokens": 1050}, {"name": "tools", "tokens": 2400, "count": 21},
+           {"name": "user", "tokens": 120, "count": 3}]}
+```
+
+Part names: `instructions`, `summary`, `notes`, `date`, `tools`, `user`,
+`assistant`, `tool`. Sizes are estimates. `left_out` counts stored messages
+that no longer fit. With `full`, the first five have their `text`, and
+`messages` holds the conversation as `{role, text}`, oldest first; if the
+answer would pass the line limit, the oldest texts are left out. Private notes
+appear as their labels only. Topic notes are not included: they are attached
+to a message when it mentions their topic. On the main socket it gets
+`error {code: "forbidden"}`.
+
 ## Kamu → client
 
 ### `session` (CLI socket only)
@@ -402,7 +426,7 @@ to the main socket.
 | Message | Main socket | CLI socket |
 | --- | --- | --- |
 | `user_message`, `approval_decision`, `stop`, `status_request`, `model_load`, `model_unload`, `system_request`, `cancel` | yes | yes (but see below) |
-| `resume`, `audit_request`, `memory`, `compact` | `forbidden` | yes |
+| `resume`, `audit_request`, `memory`, `compact`, `context_request` | `forbidden` | yes |
 | `local_approval` | `forbidden` | if `gateway.cli.approvals` is on, else `forbidden` |
 
 `approval_decision` is accepted on both sockets but only counts if its
