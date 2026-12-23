@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 from pathlib import Path
 
 import httpx
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 from kamu.web.extract import extract
 from kamu.web.fetch import FetchError, FetchLimits, check_url, fetch
-from kamu.web.net import BlockedAddress, guarded_client, public_ip
+from kamu.web.net import BlockedAddress, guarded_client, pinned_client, public_ip
 from kamu.web.search import DailyQuota, Searcher, SearchError, format_results
 from kamu.web.server import WebSettings, build_server
 
@@ -328,6 +330,64 @@ async def test_daily_quota_persists(tmp_path: Path) -> None:
             await Searcher("tavily", None, DailyQuota(path, 2)).search(c, "q", 3)
 
 
+SEARXNG = {
+    "results": [
+        {"title": "S1", "url": "https://s1.example/", "content": "one", "publishedDate": "2026-12-01T00:00:00"},
+        {"title": "bad", "url": "http:///go/v1/x"},
+    ],
+    "unresponsive_engines": [["duckduckgo", "CAPTCHA"]],
+}
+
+
+async def test_searxng_search() -> None:
+    seen: list[httpx.Request] = []
+    async with _api(payload=SEARXNG, seen=seen) as c:
+        results = await Searcher("searxng", None, DailyQuota(None, 10)).search(c, "!!g :fr what is !important", 5)
+    assert [(r.title, r.url, r.snippet, r.age) for r in results] == [
+        ("S1", "https://s1.example/", "one", "2026-12-01T00:00:00")
+    ]
+    assert dict(seen[0].url.params) == {"q": "g fr what is important", "format": "json"}  # no SearXNG commands
+
+
+@pytest.mark.parametrize(
+    ("status", "payload", "msg"),
+    [
+        (200, {"results": [], "unresponsive_engines": [["duckduckgo", "CAPTCHA"]]}, "refusing searches for now"),
+        (403, {}, "json format"),
+        (500, {}, "SearXNG answered HTTP 500"),
+        (200, [], "unreadable"),
+    ],
+)
+async def test_searxng_errors(status: int, payload: object, msg: str) -> None:
+    async with _api(status, payload) as c:
+        with pytest.raises(SearchError, match=msg):
+            await Searcher("searxng", None, DailyQuota(None, 10)).search(c, "q", 5)
+
+
+async def test_only_searches_reach_searxng() -> None:
+    hits: list[str] = []
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        hits.append((await reader.readuntil(b"\r\n\r\n")).split(b" ")[1].decode())
+        body = json.dumps(SEARXNG).encode()
+        writer.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.80", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        # Whatever a URL says, the pinned client goes to the one address.
+        async with pinned_client(5, "127.0.0.80", port) as c:
+            assert (await c.get("http://169.254.169.254/x")).status_code == 200
+        mcp = build_server(WebSettings(search_provider="searxng", searxng=("127.0.0.80", port)))
+        assert "https://s1.example/" in str(await mcp.call_tool("search", {"query": "q"}))
+        assert hits == ["/x", "/search?q=q&format=json"]
+        with pytest.raises(ToolError):
+            await mcp.call_tool("fetch", {"url": f"http://127.0.0.80:{port}/search?q=q"})
+        assert len(hits) == 2  # a page fetch can't get there
+
+
 # ---- the MCP server -----------------------------------------------------------------
 
 
@@ -338,4 +398,6 @@ async def test_server_tools_by_provider() -> None:
     assert await names() == {"search", "fetch"}  # tavily, keyless
     assert await names(search_provider="brave") == {"fetch"}  # brave without a key
     assert await names(search_provider="brave", search_key="k") == {"search", "fetch"}
+    assert await names(search_provider="searxng") == {"fetch"}  # no address
+    assert await names(search_provider="searxng", searxng=("127.0.0.80", 8888)) == {"search", "fetch"}
     assert await names(search_provider=None) == {"fetch"}

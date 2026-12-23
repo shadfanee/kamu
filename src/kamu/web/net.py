@@ -97,6 +97,35 @@ class GuardedBackend(httpcore.AsyncNetworkBackend):
         await self.inner.sleep(seconds)
 
 
+class PinnedBackend(httpcore.AsyncNetworkBackend):
+    """Connects to one fixed address, whatever host a URL names."""
+
+    def __init__(self, address: str, port: int) -> None:
+        self.inner = httpcore.AnyIOBackend()
+        self.address = address
+        self.port = port
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        return await self.inner.connect_tcp(
+            self.address, self.port, timeout=timeout, local_address=local_address, socket_options=socket_options
+        )
+
+    async def connect_unix_socket(
+        self, path: str, timeout: float | None = None, socket_options: Iterable[Any] | None = None
+    ) -> httpcore.AsyncNetworkStream:
+        raise BlockedAddress("unix sockets are not allowed")
+
+    async def sleep(self, seconds: float) -> None:
+        await self.inner.sleep(seconds)
+
+
 class _nullctx:
     def __enter__(self) -> None:
         return None
@@ -111,10 +140,19 @@ def guarded_client(timeout: float, resolver: Resolver = system_resolve) -> httpx
     No proxies from the environment, no cookies kept between calls, no
     automatic redirects (callers follow them and check each hop).
     """
+    return _client(timeout, GuardedBackend(resolver))
+
+
+def pinned_client(timeout: float, address: str, port: int) -> httpx.AsyncClient:
+    """An httpx client that can only reach ``address:port``: the user's own SearXNG.
+    Used for searches only; page fetches always go through ``guarded_client``."""
+    return _client(timeout, PinnedBackend(address, port))
+
+
+def _client(timeout: float, backend: httpcore.AsyncNetworkBackend) -> httpx.AsyncClient:
     transport = httpx.AsyncHTTPTransport(trust_env=False, retries=0)
-    pool = transport._pool
-    # httpcore picks its network backend at construction; swap in the guarded one.
-    pool._network_backend = GuardedBackend(resolver)
+    # httpcore picks its network backend at construction; swap in ours.
+    transport._pool._network_backend = backend
     return httpx.AsyncClient(
         transport=transport,
         timeout=httpx.Timeout(timeout),

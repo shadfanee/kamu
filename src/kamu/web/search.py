@@ -5,8 +5,10 @@ Providers (``web.search_provider``):
 * ``tavily``: works without an account (Tavily's keyless mode, rate-limited per
   IP address); a free API key raises the limits.
 * ``brave``: Brave Search API; needs a key.
+* ``searxng``: the user's own SearXNG on this machine, which asks several search
+  engines; no account.
 
-Only the query and a result count leave the machine. Results are cached in
+Only the query (and, for the APIs, a result count) leaves the machine. Results are cached in
 memory for a few minutes (not on disk), so repeated questions don't spend the
 quota or run into rate limits. Failures are never cached.
 """
@@ -29,12 +31,14 @@ from kamu.web.net import BlockedAddress
 
 BRAVE_URL = "https://api.search.brave.com/res/v1/web/search"
 TAVILY_URL = "https://api.tavily.com/search"
+# The client is pinned to web.searxng_address; this name is never looked up.
+SEARXNG_URL = "http://searxng.internal/search"
 MAX_QUERY_CHARS = 400
 CACHE_SECONDS = 20 * 60
 CACHE_ENTRIES = 200
 _TAGS = re.compile(r"<[^>]{0,200}>")
 
-Provider = Literal["tavily", "brave"]
+Provider = Literal["tavily", "brave", "searxng"]
 
 
 class SearchError(Exception):
@@ -132,7 +136,7 @@ def _results(items: Any, count: int, title: str, snippet: str, age: tuple[str, .
         if not isinstance(it, dict):
             continue
         url = str(it.get("url") or "")
-        if not url.startswith(("https://", "http://")):
+        if not re.match(r"https?://[^/?#\s]", url):  # a web address, with a host
             continue
         out.append(
             Result(
@@ -187,8 +191,27 @@ async def tavily_search(client: httpx.AsyncClient, key: str | None, query: str, 
     return _results(items, count, "title", "content", ("published_date",))
 
 
+async def searxng_search(client: httpx.AsyncClient, key: str | None, query: str, count: int) -> list[Result]:
+    # A query can start with SearXNG's own commands ("!engine", ":lang"): keep them plain text.
+    plain = " ".join(w.lstrip("!:") if w[0] in "!:" else w for w in query.split()).strip()
+    if not plain:
+        raise SearchError("the search query is empty")
+    resp = await client.get(SEARXNG_URL, params={"q": plain, "format": "json"}, headers={"Accept": "application/json"})
+    if resp.status_code == 403:
+        raise SearchError("SearXNG refused the search; its settings must allow the json format")
+    if resp.status_code >= 400:
+        raise _http_error(resp, "SearXNG")
+    data = _json(resp, "SearXNG")
+    if not isinstance(data, dict):
+        raise SearchError("SearXNG sent an unreadable answer")
+    results = _results(data.get("results"), count, "title", "content", ("publishedDate",))
+    if not results and data.get("unresponsive_engines"):
+        raise SearchError("the search engines are refusing searches for now; try again in a while")
+    return results
+
+
 SearchFn = Callable[[httpx.AsyncClient, str | None, str, int], Awaitable[list[Result]]]
-PROVIDERS: dict[str, SearchFn] = {"tavily": tavily_search, "brave": brave_search}
+PROVIDERS: dict[str, SearchFn] = {"tavily": tavily_search, "brave": brave_search, "searxng": searxng_search}
 
 
 class Searcher:

@@ -20,8 +20,9 @@ flowchart LR
   * `web.search`: an official search API gives back titles, links and
     snippets. **Tavily** (the default) works with no account in its keyless
     mode, which is rate-limited per IP address. A free Tavily key raises the
-    limits. **Brave Search** needs a key. Only the query and a result count
-    are sent. Kamu asks for raw results only, never an AI-written answer.
+    limits. **Brave Search** needs a key. **SearXNG** is a search engine you
+    run on this machine: no account, but see [below](#your-own-search-engine-searxng).
+    Only the query and a result count are sent. Kamu asks for raw results only, never an AI-written answer.
     Results are cached in memory for 20 minutes, so repeated questions don't
     spend the quota.
   * `web.fetch`: reads one page and returns its readable text. Nothing on the
@@ -45,6 +46,38 @@ flowchart LR
      it if any address is not public, then connects to an address it checked.
      That covers redirects, so a page can't bounce a fetch to
      `http://127.0.0.1:8000`, and DNS rebinding.
+
+## Your own search engine (SearXNG)
+
+[SearXNG](https://docs.searxng.org) passes a search to several public search
+engines and merges the results. No account or key, and nobody sees all your
+searches under one name; the engines do see this machine's IP address, and
+they sometimes refuse automated searches (a CAPTCHA) for a while.
+
+```toml
+[web]
+search_provider = "searxng"
+searxng_address = "127.0.0.80:8888"
+```
+
+* **Give it an address of its own** in 127.0.0.0/8, not 127.0.0.1. systemd can
+  let the web unit through to an address but not to a port, and 127.0.0.1 is
+  where everything else on the machine listens. kamu refuses 127.0.0.1 here.
+* The exception is as narrow as it can be: systemd allows that one address,
+  nftables that address and port, and kamu-web uses it for searches only.
+  `web.fetch` still refuses every address on this machine, SearXNG's too. A
+  service listening on `0.0.0.0` with the same port number would also answer
+  there, so pick a free port.
+* SearXNG must allow the `json` format (`search.formats`). Its rate limiter can
+  stay off, since only this machine reaches it.
+* Add a firewall guard so that only the web user (and you) can use its port:
+
+```toml
+[[firewall.guards]]
+port = 8888
+users = ["web", "@operator"]
+label = "SearXNG"
+```
 
 ## Rules in the gateway
 
@@ -139,7 +172,7 @@ server's prompt cache stays useful.
 ## Choices and what was left out
 
 Hermes Agent's web tools were the reference. Two of its ideas were kept: a
-choice of providers with a keyless one, and a short search cache. Four were
+choice of providers with a keyless one, and a short search cache. Three were
 left out:
 
 * **Scraping a search engine's pages** (DuckDuckGo, through the `ddgs`
@@ -149,8 +182,6 @@ left out:
   checks.
 * **Rotating through several vendors' free tiers.** Every vendor would see
   your queries.
-* **A self-hosted metasearch engine (SearXNG).** kamu-web would need a
-  firewall exception to reach it on this machine, and it scrapes too.
 * **Extract through the search provider, multi-URL extract, and a page cache on
   disk.** kamu-web reads pages itself, so the provider never sees which pages
   you read. One URL per call keeps one approval per address.

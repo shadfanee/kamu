@@ -135,6 +135,7 @@ def _context(cfg: KamuConfig) -> dict[str, object]:
         "web_dns": [f"{a}/{32 if ':' not in a else 128}" for a in cfg.web.dns_servers],
         "web_dns4": [a for a in cfg.web.dns_servers if ":" not in a],
         "web_dns6": [a for a in cfg.web.dns_servers if ":" in a],
+        "searxng": cfg.web.searxng,
         "files": cfg.files if cfg.files.enabled else None,
         "term": cfg.term if cfg.term.enabled else None,
     }

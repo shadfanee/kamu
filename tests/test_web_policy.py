@@ -214,6 +214,31 @@ def test_render_web_units_and_firewall() -> None:
     assert "web" not in plain["/etc/kamu/nftables-kamu.nft"].split("table inet kamu {", 1)[1]
 
 
+def test_searxng_config() -> None:
+    with pytest.raises(ValidationError, match=r"needs web\.searxng_address"):
+        _cfg(web={"search_provider": "searxng"})
+    with pytest.raises(ValidationError, match="takes no web"):
+        _cfg(web={"search_provider": "searxng", "searxng_address": "127.0.0.80:8888", "search_credential": "k"})
+    for bad in ("127.0.0.1:8888", "127.0.0.53:8888", "192.0.2.5:8888", "8.8.8.8:8888", "0.0.0.0:8888", "[::1]:8888"):
+        with pytest.raises(ValidationError, match="used by nothing else"):
+            _cfg(web={"search_provider": "searxng", "searxng_address": bad})
+
+
+def test_render_searxng_opens_one_address_and_port() -> None:
+    web = {"enabled": True, "search_provider": "searxng", "searxng_address": "127.0.0.80:8888"}
+    files = {f.path: f.content for f in render_bundle(_cfg(web=web))}
+    svc = files["/etc/systemd/system/kamu-web.service"]
+    assert "--search-provider searxng --searxng-address 127.0.0.80:8888 --max-results" in svc
+    assert "\nIPAddressAllow=127.0.0.53/32 127.0.0.80/32\nIPAddressDeny=localhost" in svc
+    nft = files["/etc/kamu/nftables-kamu.nft"]
+    rule = 'meta skuid "web" ip daddr 127.0.0.80 tcp dport 8888 accept'
+    assert nft.count("127.0.0.80") == nft.count(rule) == 1
+    assert nft.index(rule) < nft.index('skuid "web" ip daddr { 0.0.0.0/8')
+    # An address set for another provider opens nothing.
+    off = render_bundle(_cfg(web={**web, "search_provider": "tavily"}))
+    assert not any("127.0.0.80" in f.content for f in off)
+
+
 def test_policy_checks_for_web() -> None:
     cfg = _cfg(web={"enabled": True}, mcp=[{"name": "mail", "url": "http://127.0.0.1:7000/mcp"}])
     problems = check_policy_against_config(

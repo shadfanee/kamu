@@ -22,8 +22,9 @@ from pydantic import Field
 from starlette.types import ASGIApp
 
 from kamu import __version__
+from kamu.config.schema import parse_hostport
 from kamu.web.fetch import FetchError, FetchLimits, fetch
-from kamu.web.net import Resolver, guarded_client, system_resolve
+from kamu.web.net import Resolver, guarded_client, pinned_client, system_resolve
 from kamu.web.search import DailyQuota, Searcher, SearchError, format_results
 
 log = logging.getLogger("kamu.web")
@@ -36,6 +37,8 @@ class WebSettings:
     # "tavily" works without a key (rate-limited); "brave" needs one. None: no search tool.
     search_provider: str | None = "tavily"
     search_key: str | None = None
+    # "searxng": the one local address it is reached at.
+    searxng: tuple[str, int] | None = None
     max_results: int = 8
     searches_per_day: int = 200
     state_dir: Path | None = None
@@ -53,6 +56,8 @@ def build_server(settings: WebSettings, resolver: Resolver = system_resolve) -> 
 
     if settings.search_provider == "brave" and not settings.search_key:
         log.warning("search is off: Brave Search needs an API key")
+    elif settings.search_provider == "searxng" and settings.searxng is None:
+        log.warning("search is off: SearXNG needs its address")
     elif settings.search_provider:
         searcher = Searcher(settings.search_provider, settings.search_key, quota)
 
@@ -69,7 +74,12 @@ def build_server(settings: WebSettings, resolver: Resolver = system_resolve) -> 
             count: Annotated[int, Field(ge=1, le=20, description="How many results (at most 20)")] = 8,
         ) -> str:
             count = max(1, min(count, max_n))
-            async with guarded_client(settings.search_timeout, resolver) as client:
+            local = settings.searxng if settings.search_provider == "searxng" else None
+            async with (
+                pinned_client(settings.search_timeout, *local)
+                if local
+                else guarded_client(settings.search_timeout, resolver)
+            ) as client:
                 try:
                     results = await searcher.search(client, query, count)
                 except SearchError as e:
@@ -134,7 +144,8 @@ def main(argv: list[str] | None = None) -> None:
     where = ap.add_mutually_exclusive_group()
     where.add_argument("--uds", help="listen on this Unix socket (default: the socket systemd passes in)")
     where.add_argument("--port", type=int, help="listen on 127.0.0.1:PORT (development only)")
-    ap.add_argument("--search-provider", choices=["tavily", "brave", "none"], default="tavily")
+    ap.add_argument("--search-provider", choices=["tavily", "brave", "searxng", "none"], default="tavily")
+    ap.add_argument("--searxng-address", type=parse_hostport, help="where SearXNG listens (ADDRESS:PORT)")
     ap.add_argument("--search-credential", help="systemd credential name holding the search API key")
     ap.add_argument("--search-key-file", help="file holding the search API key (development)")
     ap.add_argument("--max-results", type=int, default=8)
@@ -152,13 +163,14 @@ def main(argv: list[str] | None = None) -> None:
     settings = WebSettings(
         search_provider=None if a.search_provider == "none" else a.search_provider,
         search_key=_read_key(a.search_credential, a.search_key_file),
+        searxng=a.searxng_address,
         max_results=max(1, min(20, a.max_results)),
         searches_per_day=max(1, a.searches_per_day),
         state_dir=Path(a.state_dir.split(":", 1)[0]) if a.state_dir else None,
         fetch=FetchLimits(max_bytes=a.fetch_max_bytes, max_chars=a.fetch_max_chars, timeout=a.fetch_timeout),
     )
     app = build_app(settings)
-    mode = "keyless" if settings.search_provider == "tavily" and not settings.search_key else "with API key"
+    mode = "with API key" if settings.search_key else "keyless"
     log.info("kamu-web %s ready (search: %s, %s)", __version__, settings.search_provider or "off", mode)
     common: dict[str, Any] = {
         "log_level": "warning",

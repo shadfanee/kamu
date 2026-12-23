@@ -171,11 +171,15 @@ socket = "/run/kamu-web/web.sock"
 #   "tavily"  works without an account (Tavily's keyless mode, rate-limited per
 #             IP address); a free API key raises the limits.
 #   "brave"   Brave Search API; needs a key.
+#   "searxng" your own SearXNG on this machine: no account, no key.
 #   "none"    no search, only web.fetch.
 search_provider = "tavily"
 # The API key, as a systemd credential for the web unit only (not the gateway).
 # Optional for tavily, required for brave. Default: unset.
 # search_credential = "search-api-key"
+# For "searxng": where it listens. Give it a loopback address of its own, not
+# 127.0.0.1: kamu-web is let through to this address and port only.
+# searxng_address = "127.0.0.80:8888"
 # Results per search, at most (default 8), and searches per day (default 200).
 max_results = 8
 searches_per_day = 200

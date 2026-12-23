@@ -25,6 +25,10 @@ table inet {{ cfg.firewall.table }} {
 {% if web_dns4 %}
 		meta skuid "{{ web.user }}" ip daddr { {{ web_dns4 | join(', ') }} } meta l4proto { tcp, udp } th dport 53 accept
 {% endif %}
+{% if searxng %}
+		# The search engine on this machine (SearXNG): this address and port only.
+		meta skuid "{{ web.user }}" ip daddr {{ searxng[0] }} tcp dport {{ searxng[1] }} accept
+{% endif %}
 {% if web_dns6 %}
 		meta skuid "{{ web.user }}" ip6 daddr { {{ web_dns6 | join(', ') }} } meta l4proto { tcp, udp } th dport 53 accept
 {% endif %}

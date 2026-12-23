@@ -317,8 +317,12 @@ class Web(_Model):
     user: Name = "web"
     socket: SafePath = "/run/kamu-web/web.sock"
     # Search API. "tavily" works without an account (keyless, rate-limited per IP
-    # address); a free key raises the limits. "brave" needs a key. "none": fetch only.
-    search_provider: Literal["tavily", "brave", "none"] = "tavily"
+    # address); a free key raises the limits. "brave" needs a key. "searxng": your own
+    # SearXNG on this machine, no account. "none": fetch only.
+    search_provider: Literal["tavily", "brave", "searxng", "none"] = "tavily"
+    # Where SearXNG listens: a loopback address of its own (such as 127.0.0.80:8888), since
+    # the web unit is let through to that address. Never 127.0.0.1, where other services are.
+    searxng_address: HostPort | None = None
     # The API key, as a systemd credential for the web unit only.
     search_credential: CredName | None = None
     max_results: Annotated[int, Field(ge=1, le=20)] = 8
@@ -335,7 +339,26 @@ class Web(_Model):
     def _provider(self) -> Web:
         if self.search_provider == "brave" and not self.search_credential:
             raise ValueError("web.search_provider 'brave' needs web.search_credential (an API key)")
+        if self.search_provider == "searxng":
+            if self.searxng_address is None:
+                raise ValueError("web.search_provider 'searxng' needs web.searxng_address")
+            if self.search_credential:
+                raise ValueError("web.search_provider 'searxng' takes no web.search_credential")
+        if self.searxng_address is not None:
+            ip = ipaddress.ip_address(parse_hostport(self.searxng_address)[0])
+            if ip.version != 4 or not ip.is_loopback or str(ip) == "127.0.0.1" or str(ip) in self.dns_servers:
+                raise ValueError(
+                    "web.searxng_address must be a 127.x.x.x address used by nothing else "
+                    "(not 127.0.0.1 or a DNS server), such as 127.0.0.80:8888"
+                )
         return self
+
+    @property
+    def searxng(self) -> tuple[str, int] | None:
+        """SearXNG's (address, port), when it is the search provider."""
+        if self.search_provider != "searxng" or self.searxng_address is None:
+            return None
+        return parse_hostport(self.searxng_address)
 
     @field_validator("dns_servers")
     @classmethod

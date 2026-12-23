@@ -5,6 +5,16 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-22
+
+### Added
+- `web.search_provider = "searxng"`: search through your own SearXNG on this machine, with no
+  account or API key. It needs a loopback address of its own (`web.searxng_address`), the only
+  local address and port kamu-web may then reach, for searches only.
+
+### Changed
+- kamu-chat clears the terminal, scrollback included, when it opens.
+
 ## [0.10.0] - 2026-12-22
 
 ### Added

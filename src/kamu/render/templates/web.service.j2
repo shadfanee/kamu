@@ -10,7 +10,7 @@ Wants=network-online.target
 Type=simple
 User={{ web.user }}
 Group={{ web.user }}
-ExecStart={{ p.kamu_bin_dir }}/kamu-web --search-provider {{ web.search_provider }}{% if web.search_credential %} --search-credential {{ web.search_credential }}{% endif %} --max-results {{ web.max_results }} --searches-per-day {{ web.searches_per_day }} --fetch-max-bytes {{ web.fetch_max_bytes }} --fetch-max-chars {{ web.fetch_max_chars }} --fetch-timeout {{ web.fetch_timeout }}
+ExecStart={{ p.kamu_bin_dir }}/kamu-web --search-provider {{ web.search_provider }}{% if web.search_credential %} --search-credential {{ web.search_credential }}{% endif %}{% if searxng %} --searxng-address {{ web.searxng_address }}{% endif %} --max-results {{ web.max_results }} --searches-per-day {{ web.searches_per_day }} --fetch-max-bytes {{ web.fetch_max_bytes }} --fetch-max-chars {{ web.fetch_max_chars }} --fetch-timeout {{ web.fetch_timeout }}
 Sockets={{ s.web_socket_unit }}
 Restart=on-failure
 RestartSec=3
@@ -26,7 +26,11 @@ InaccessiblePaths=-{{ p.config_dir }} -{{ p.state_dir }} -{{ gateway.socket.rspl
 # Network: the internet's public addresses, and DNS through the local resolver.
 # Everything on this machine and the local network is refused (the firewall
 # repeats this per user, and kamu-web checks every address it connects to).
-IPAddressAllow={{ web_dns | join(' ') }}
+{% if searxng %}
+# {{ searxng[0] }} is SearXNG's own loopback address (the firewall also fixes the port).
+{% endif %}
+IPAddressAllow={{ web_dns | join(' ') }}{% if searxng %} {{ searxng[0] }}/32{% endif %}
+
 IPAddressDeny=localhost link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 240.0.0.0/4 ::/128 fc00::/7 fec0::/10
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SocketBindDeny=any
