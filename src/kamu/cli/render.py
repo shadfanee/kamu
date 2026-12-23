@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 from typing import Any, ClassVar
 
@@ -24,12 +25,16 @@ from rich.theme import Theme
 
 from kamu.cli.client import clean
 
-ACCENT = "#5fd7af"  # Kamu teal
-ACCENT_DIM = "#3a8f75"
-WARN = "#e5c07b"
-ERR = "#e06c75"
-OK = "#98c379"
-MUTED = "grey50"
+FG = "#d8dae6"
+BG = "#272935"  # slate, not black: the whole window while kamu-chat runs
+BAR = "#1c1e27"  # the header bar and your own messages
+ACCENT = "#b99cf5"  # violet
+ACCENT_DIM = "#655a8c"
+CHIP = "#4d4175"  # behind the version and the selected option
+WARN = "#f0c38a"
+ERR = "#f07a86"
+OK = "#8fdc9f"
+MUTED = "#9a9db0"
 
 THEME = Theme(
     {
@@ -40,7 +45,7 @@ THEME = Theme(
         "markdown.h5": "italic",
         "markdown.h6": "italic dim",
         "markdown.code": f"{ACCENT}",
-        "markdown.block_quote": "italic grey70",
+        "markdown.block_quote": f"italic {MUTED}",
         "markdown.hr": MUTED,
         "markdown.link": f"underline {ACCENT}",
         "markdown.link_url": f"underline {ACCENT_DIM}",
@@ -54,8 +59,17 @@ THEME = Theme(
     }
 )
 
-# "KAMU" in two rows of half blocks.
-LOGO = ("█▄▀ ▄▀█ █▀▄▀█ █ █", "█ █ █▀█ █ ▀ █ █▄█")
+# A robot, cut out of a field of dots (each character is 2x4 dots).
+LOGO = (
+    "⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠉⠉⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿",
+    "⣿⣿⣿⣿⣿⡿⠟⠛⠛⠛⠃⠘⠛⠛⠛⠻⢿⣿⣿⣿⣿⣿",
+    "⣿⣿⣿⡟⢻⠀⠀⣤⣤⠀⠀⠀⠀⣤⣤⠀⠀⡟⢻⣿⣿⣿",
+    "⣿⣿⣿⡇⢸⠀⠀⠛⠛⠀⠀⠀⠀⠛⠛⠀⠀⡇⢸⣿⣿⣿",
+    "⣿⣿⣿⣿⣿⣄⡀⠀⠀⠉⠉⠉⠉⠀⠀⢀⣠⣿⣿⣿⣿⣿",
+    "⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿",
+)
+# Its colors, from the middle outwards.
+GLOW = ("#f0c38a", "#ec9a86", "#d9738f", "#b2569a", "#83459a", "#5b3a86")
 
 
 class _Heading(Heading):
@@ -151,37 +165,47 @@ def split_blocks(buf: str) -> tuple[list[str], str]:
     return blocks, rest.lstrip("\n") if not blocks else rest
 
 
+def logo() -> Text:
+    """The robot, glowing from the middle outwards."""
+    out = Text(no_wrap=True)
+    mid_x, mid_y = (len(LOGO[0]) - 1) / 2, (len(LOGO) - 1) / 2
+    for y, row in enumerate(LOGO):
+        for x, ch in enumerate(row):
+            far = math.hypot((x - mid_x) / mid_x, (y - mid_y) / mid_y) / math.sqrt(2)
+            out.append(ch, style=GLOW[min(len(GLOW) - 1, int(far * len(GLOW)))])
+        if y < len(LOGO) - 1:
+            out.append("\n")
+    return out
+
+
 def banner(info: dict[str, Any], width: int, color: bool = True) -> str:
-    """The welcome box: the KAMU logo and version, then the session facts."""
-    head = Table.grid(padding=(0, 3))
-    head.add_column(no_wrap=True)
-    head.add_column(no_wrap=True)
-    title = Text("kamu ", style=f"bold {ACCENT}")
-    title.append(f"v{info.get('version', '?')}", style=MUTED)
-    head.add_row(
-        Text("\n".join(LOGO), style=f"bold {ACCENT}"),
-        Text.assemble(title, "\n", Text("your assistant, on this machine", style=MUTED)),
-    )
-    facts = Table.grid(padding=(0, 2))
-    facts.add_column(style=MUTED, no_wrap=True)
-    facts.add_column(overflow="fold")
+    """The header bar: the robot, the name and version, and the session facts."""
     model = clean(str(info.get("model_id") or "unknown"))
     limit = info.get("context_limit")
     if isinstance(limit, int):
         model += f" · {human_tokens(limit)} context"
-    facts.add_row("model", model)
-    facts.add_row("approve", "here or on your phone" if info.get("local_approvals") else "on your phone")
-    if info.get("socket"):
-        facts.add_row("socket", Text(clean(str(info["socket"])), style=MUTED))
-    body = Table.grid()
-    body.add_row(head)
-    body.add_row("")
-    body.add_row(facts)
-    body.add_row("")
-    body.add_row(Text("/help for commands · ? for shortcuts · esc to interrupt", style=MUTED))
-    sock = len(str(info.get("socket") or ""))
-    w = min(width, max(64, sock + 15))
-    return to_ansi(Panel(body, box=ROUNDED, border_style=ACCENT_DIM, padding=(0, 1), width=w), width, color)
+    approve = "here or on your phone" if info.get("local_approvals") else "on your phone"
+    text = Text.assemble(
+        ("Kamu ", "bold"),
+        (f" v{clean(str(info.get('version', '?')))} ", f"{ACCENT} on {CHIP}"),
+        ("\nYour assistant, on this machine\n\n", OK),
+        ("Model    ", MUTED),
+        (model, ""),
+        ("\nApprove  ", MUTED),
+        (approve, ""),
+        ("\n/help", ACCENT),
+        (" commands   ", MUTED),
+        ("?", ACCENT),
+        (" shortcuts   ", MUTED),
+        ("esc", ACCENT),
+        (" interrupt", MUTED),
+    )
+    bar = Table.grid(padding=(0, 3, 0, 0))
+    if width >= 72:  # no room for the robot in a narrow window
+        bar.add_row(logo(), text)
+    else:
+        bar.add_row(text)
+    return to_ansi(Padding(bar, (1, 2), style=f"{FG} on {BAR}", expand=True), width, color)
 
 
 def human_tokens(n: int) -> str:
@@ -195,9 +219,9 @@ def human_tokens(n: int) -> str:
 
 def user_echo(text: str, width: int, color: bool = True) -> str:
     """The user's message as it stays in the scrollback."""
-    t = Text("> ", style=MUTED)
-    t.append(clean(text))
-    return to_ansi(Padding(t, (0, 1), style="on grey15", expand=True), width, color)
+    row = Table.grid(padding=(0, 1, 0, 0))
+    row.add_row(Text("❯", style=f"bold {ACCENT}"), Text(clean(text)))
+    return to_ansi(Padding(row, (0, 1), style=f"{FG} on {BAR}", expand=True), width, color)
 
 
 def args_preview(args: str | None, limit: int = 120) -> str:

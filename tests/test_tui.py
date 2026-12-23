@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import re
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
@@ -12,10 +15,12 @@ from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.styles import default_ui_style, merge_styles
+from prompt_toolkit.utils import get_cwidth
 
 from kamu.cli import render
 from kamu.cli.chat import Chat
 from kamu.cli.client import KamuClient
+from kamu.cli.termcolors import terminal_colors
 from kamu.cli.tui import STYLE, TuiUI
 
 from .harness import harness
@@ -60,7 +65,7 @@ def test_split_blocks_keeps_code_fences_whole() -> None:
     assert [*got, buf] == ["para *a*", "- x\n- y", "```py\nz = 1\n\nw = 2\n```", "end"]
 
 
-def test_approval_menu_has_no_background() -> None:
+def test_approval_menu_has_no_stray_background() -> None:
     """prompt_toolkit's default styles (such as "menu") must not leak a background into the menu."""
     ui = TuiUI("sock", color=True)
     ui.queue = [
@@ -71,12 +76,62 @@ def test_approval_menu_has_no_background() -> None:
     styles = {frag[0] for frag in ui._menu()}
     assert "class:approval.selected" in styles
     for style in styles:
-        assert not merged.get_attrs_for_style_str(style).bgcolor, style
+        if style != "class:approval.selected":  # the highlight
+            assert not merged.get_attrs_for_style_str(style).bgcolor, style
+
+
+INFO = {"version": "9.9", "model_id": "m", "context_limit": 32768, "local_approvals": True}
 
 
 def test_banner_has_logo_and_facts() -> None:
-    out = plain(render.banner({"version": "9.9", "model_id": "m", "context_limit": 32768, "local_approvals": True}, 80))
-    assert render.LOGO[0] in out and "v9.9" in out and "32k context" in out and "here or on your phone" in out
+    out = plain(render.banner(INFO, 80))
+    assert all(row in out for row in render.LOGO)
+    assert "v9.9" in out and "32k context" in out and "here or on your phone" in out
+
+
+@pytest.mark.parametrize("width", [40, 71, 72, 200])
+def test_banner_is_a_bar_across_the_window(width: int) -> None:
+    lines = plain(render.banner(INFO, width)).split("\n")
+    assert {get_cwidth(line) for line in lines} == {width}
+    assert (render.LOGO[0] in "\n".join(lines)) == (width >= 72)
+
+
+# ---- the terminal's own colors ---------------------------------------------------------
+
+
+def _terminal(master: int, answer: bytes, seen: list[bytes]) -> None:
+    """The other end of a pty: answers the first question, then records what is written."""
+    buf = b""
+    while b"\x1b[c" not in buf:
+        buf += os.read(master, 1024)
+    os.write(master, answer)
+    with contextlib.suppress(OSError):
+        while data := os.read(master, 1024):
+            seen.append(data)
+
+
+@pytest.mark.parametrize("knows_colors", [True, False])
+def test_terminal_colors_are_set_and_restored(knows_colors: bool) -> None:
+    master, slave = os.openpty()
+    colors = b"\x1b]10;rgb:e2e2/e5e5/ecec\x07\x1b]11;rgb:1111/1313/1818\x1b\\" if knows_colors else b""
+    seen: list[bytes] = []
+    t = threading.Thread(target=_terminal, args=(master, colors + b"\x1b[?62;1;4c", seen), daemon=True)
+    t.start()
+    with (
+        contextlib.suppress(KeyboardInterrupt),
+        terminal_colors("#aaaaaa", "#222222", fd_in=slave, fd_out=slave, timeout=5) as on,
+    ):
+        assert on is knows_colors
+        raise KeyboardInterrupt  # restored whatever ends the app
+    os.close(slave)
+    t.join(5)
+    os.close(master)
+    out = b"".join(seen)
+    if knows_colors:
+        assert out.index(b"\x1b]11;#222222") < out.index(b"\x1b]11;#111318")
+        assert b"\x1b]10;#e2e5ec" in out
+    else:
+        assert out == b""  # can't be restored, so never changed
 
 
 # ---- the app ------------------------------------------------------------------------
@@ -130,7 +185,7 @@ async def test_app_chat_renders_markdown(tmp_path: Path) -> None:
         await until(lambda: not ui.busy and "You said" in ui.text)
 
     ui = await run_app(tmp_path, keys)
-    assert "> say **hi**" in ui.text  # your message, as typed
+    assert "❯ say **hi**" in ui.text  # your message, as typed
     assert "● You said: say hi" in ui.text  # the reply, formatted
     assert ui.context and ui.context["used"] > 0
 

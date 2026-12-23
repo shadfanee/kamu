@@ -5,6 +5,12 @@ Deployments pin a tag; read this before bumping.
 
 ## [Unreleased]
 
+### Changed
+- kamu-chat has a new look: a slate background, a header bar across the window with a dotted
+  robot, violet accents, and a highlighted choice in the approval menu. The terminal's own
+  colors come back when it closes; terminals that can't report theirs keep them, and
+  `--no-color` or `NO_COLOR` turns all of it off. The header no longer shows the socket path.
+
 ### Fixed
 - kamu-chat: the approval menu no longer has a gray background that made its text hard to read,
   and the command or arguments to approve are shown in the terminal's normal text color.

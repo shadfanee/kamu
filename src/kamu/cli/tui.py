@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import textwrap
 import time
 from collections.abc import Callable
 from typing import Any
@@ -42,6 +43,7 @@ from prompt_toolkit.utils import get_cwidth
 from kamu.cli import render
 from kamu.cli.chat import COMMANDS, Chat
 from kamu.cli.client import KamuClient, clean
+from kamu.cli.termcolors import terminal_colors
 
 # Printed entries kept for redrawing after a resize, and how long the size must
 # stay the same before redrawing.
@@ -56,18 +58,18 @@ STYLE = Style.from_dict(
         "border": render.ACCENT_DIM,
         "border.approval": render.WARN,
         "prompt": f"{render.ACCENT} bold",
-        "placeholder": "#6c6c6c italic",
-        "hint": "#808080",
+        "placeholder": "#7d8096 italic",
+        "hint": render.MUTED,
         "spinner": render.ACCENT,
         "spinner.text": f"{render.ACCENT}",
-        "spinner.meta": "#808080",
-        "suggest": "#a0a0a0",
+        "spinner.meta": render.MUTED,
+        "suggest": render.FG,
         "suggest.selected": f"{render.ACCENT} bold",
-        "suggest.meta": "#6c6c6c",
+        "suggest.meta": render.MUTED,
         "status.ok": render.OK,
         "status.warn": render.WARN,
         "status.err": render.ERR,
-        "status.muted": "#808080",
+        "status.muted": render.MUTED,
         # Not "menu.*": prompt_toolkit's own "menu" style has a gray background, which these would inherit.
         "approval.title": f"{render.WARN} bold",
         "approval.tool": f"{render.ACCENT} bold",
@@ -75,9 +77,9 @@ STYLE = Style.from_dict(
         "approval.warn": render.WARN,
         "approval.add": render.OK,
         "approval.del": render.ERR,
-        "approval.selected": f"{render.ACCENT} bold",
+        "approval.selected": f"bg:{render.CHIP} #ffffff bold",
         "approval.option": "",
-        "approval.hint": "#808080",
+        "approval.hint": render.MUTED,
     }
 )
 
@@ -262,14 +264,14 @@ class TuiUI:
             self.activity = f"Running {clean(name)}"
         elif phase == "done":
             if ev.get("ok"):
-                self._result("done", "grey50")
+                self._result("done", render.MUTED)
             else:
                 self._result(f"failed: {ev.get('detail') or 'error'}", render.ERR)
             self.activity = "Thinking"
         elif phase == "refused":
             self._result(f"refused: {ev.get('detail') or ''}", render.ERR)
         elif phase == "draft":
-            self._result("shown as a draft below (not sent)", "grey50")
+            self._result("shown as a draft below (not sent)", render.MUTED)
         elif phase == "approval":
             self._result("needs your approval", render.WARN)
         # A fresh "●" for the text that follows a tool call.
@@ -284,7 +286,7 @@ class TuiUI:
 
     def reply_failed(self, text: str) -> None:
         self._flush_text()
-        c, style = self.color, (render.ERR if text != "interrupted" else "grey50")
+        c, style = self.color, (render.ERR if text != "interrupted" else render.MUTED)
         self.put(lambda w: render.result_line(text, style, w, c))
         self._stop_busy()
 
@@ -321,7 +323,7 @@ class TuiUI:
         self.invalidate()
 
     def notice(self, text: str, style: str = "muted") -> None:
-        styles = {"muted": "grey50", "err": render.ERR, "warn": render.WARN, "ok": render.OK}
+        styles = {"muted": render.MUTED, "err": render.ERR, "warn": render.WARN, "ok": render.OK}
         st, c = styles.get(style, style), self.color
         self.put(lambda w: render.note(text, st, w, c))
         self.invalidate()
@@ -480,7 +482,7 @@ class TuiUI:
                 out.append(("class:approval.args", f"  {line}\n"))
         why = render.approval_reason(req)
         if why:
-            out.append(("class:approval.warn", f"Why you're asked: {why}\n"))
+            out.append(("class:approval.warn", self._wrap(f"Why you're asked: {why}") + "\n"))
         if req.get("tainted"):
             out.append(
                 ("class:approval.warn", "⚠ This conversation has read untrusted content (an email or a web page).\n")
@@ -492,13 +494,17 @@ class TuiUI:
             out.append(
                 (
                     "class:approval.selected" if sel else "class:approval.option",
-                    f"{'❯' if sel else ' '} {i + 1}. {label}",
+                    f"{' ❯' if sel else '  '} {i + 1}. {label} ",
                 )
             )
             out.append(("", "\n"))
         out.append(("", "\n"))
-        out.append(("class:approval.hint", "↑/↓ choose · enter confirm · esc decide later (/approvals)"))
+        out.append(("class:approval.hint", self._wrap("↑/↓ choose · enter confirm · esc decide later (/approvals)")))
         return out
+
+    def _wrap(self, text: str) -> str:
+        """Wrap at spaces, to the inside of the menu's box (the window itself breaks words)."""
+        return textwrap.fill(text, max(20, self.width - 4))
 
     def _focus_menu(self) -> None:
         if self.app is not None:
@@ -527,7 +533,7 @@ class TuiUI:
             dont_extend_height=True,
         )
         input_box = _box(
-            VSplit([Window(FormattedTextControl([("class:prompt", "> ")]), width=2), self.input_window]), "class:border"
+            VSplit([Window(FormattedTextControl([("class:prompt", "❯ ")]), width=2), self.input_window]), "class:border"
         )
         self.menu_window = Window(
             FormattedTextControl(self._menu, focusable=True, show_cursor=False),
@@ -780,8 +786,10 @@ async def run_tui(client: KamuClient, socket: str, color: bool = True) -> None:
             app.exit()
 
     reader.add_done_callback(_closed)
+    themed = color and _color_depth() is not ColorDepth.MONOCHROME
     try:
-        await app.run_async()
+        with terminal_colors(render.FG, render.BG) if themed else contextlib.nullcontext():
+            await app.run_async()
     finally:
         reader.cancel()
         with contextlib.suppress(asyncio.CancelledError):
